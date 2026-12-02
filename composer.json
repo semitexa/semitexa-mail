@@ -14,7 +14,7 @@
         "semitexa/core": ">=2026.11.05.0439 || dev-master",
         "semitexa/locale": "*",
         "semitexa/orm": ">=2026.10.29.1052 || dev-master",
-        "semitexa/ssr": "*",
+        "semitexa/ssr": ">=2026.12.02.0258 || dev-master",
         "semitexa/storage": "*"
     },
     "require-dev": {
@@ -39,7 +39,7 @@
             "floors": {
                 "semitexa/core": "2026.11.05.0439",
                 "semitexa/orm": "2026.10.29.1052",
-                "semitexa/ssr": "next"
+                "semitexa/ssr": "2026.12.02.0258"
             }
         }
     },
