@@ -10,6 +10,7 @@ use Semitexa\Core\Locale\LocaleContextInterface;
 use Semitexa\Locale\Configuration\LocaleConfig;
 use Semitexa\Locale\Context\LocaleContextStore;
 use Semitexa\Mail\Domain\Contract\MailTemplateRendererInterface;
+use Semitexa\Ssr\Application\Service\Server\SsrFacadeWiring;
 use Semitexa\Ssr\Application\Service\Template\ModuleTemplateRegistry;
 use Twig\Environment as TwigEnvironment;
 
@@ -18,6 +19,9 @@ final class TwigMailTemplateRenderer implements MailTemplateRendererInterface
 {
     #[InjectAsReadonly]
     protected LocaleContextInterface $localeContext;
+
+    #[InjectAsReadonly]
+    protected SsrFacadeWiring $facadeWiring;
 
     /**
      * Templates live inside a module, under its template directory
@@ -102,6 +106,12 @@ final class TwigMailTemplateRenderer implements MailTemplateRendererInterface
      */
     private function renderParts(string $templateHandle, array $variables): array
     {
+        // A job run by scheduler:work is not the HTTP worker that wires the SSR facades at start; without
+        // this the first template threw "ModuleTemplateCatalog requires ModuleRegistry" and every retry failed.
+        // A no-op in the worker. Not injected when built by hand (the unit tests wire the registry themselves).
+        if (isset($this->facadeWiring)) {
+            $this->facadeWiring->wire();
+        }
         $twig = ModuleTemplateRegistry::getTwig();
         $base = $this->resolveBase($twig, $templateHandle);
 
