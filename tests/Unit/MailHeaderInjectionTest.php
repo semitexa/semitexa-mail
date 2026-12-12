@@ -30,6 +30,29 @@ final class MailHeaderInjectionTest extends TestCase
     }
 
     #[Test]
+    public function the_builder_refuses_a_header_the_message_writes_itself(): void
+    {
+        // A row stored before send() refused it: the builder is the last guard.
+        $message = $this->message();
+        $message->headers = ['bCc' => 'attacker@evil.example'];
+
+        $this->expectException(\InvalidArgumentException::class);
+        $this->expectExceptionMessage("The custom header \"bCc\" is one the message writes itself: set the envelope's bcc instead.");
+
+        (new MimeBuilder())->build($message);
+    }
+
+    #[Test]
+    public function a_reserved_header_name_has_a_reason_and_an_ordinary_one_none(): void
+    {
+        self::assertNull(MimeBuilder::reservedHeaderProblem(['X-Custom' => 'a', 'X-From' => 'b', 'Precedence' => 'bulk']));
+        self::assertSame(
+            'The custom header " Subject " is one the message writes itself: set the envelope\'s subject instead.',
+            MimeBuilder::reservedHeaderProblem(['X-Custom' => 'a', ' Subject ' => 'b']),
+        );
+    }
+
+    #[Test]
     public function an_attachment_name_type_or_content_id_cannot_add_a_header(): void
     {
         // They went into the part headers as given.

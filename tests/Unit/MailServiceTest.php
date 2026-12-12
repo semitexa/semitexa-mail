@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace Semitexa\Mail\Tests\Unit;
 
+use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\Attributes\Test;
 use PHPUnit\Framework\TestCase;
 use Semitexa\Core\Queue\QueueTransportFactoryInterface;
@@ -282,6 +283,75 @@ final class MailServiceTest extends TestCase
         self::assertSame('The name of cc recipient bob@example.test is not valid UTF-8.', $result->errorMessage);
         self::assertSame(0, $this->messages->count(), 'nothing stored');
         self::assertSame(0, $this->fake->count());
+    }
+
+    /** @return iterable<string, array{string, string}> */
+    public static function reservedHeaders(): iterable
+    {
+        foreach (['From' => 'from', 'Sender' => 'from', 'To' => 'to', 'Cc' => 'cc', 'Bcc' => 'bcc', 'Reply-To' => 'replyTo', 'Subject' => 'subject'] as $name => $field) {
+            yield $name => [$name, "set the envelope's {$field} instead"];
+        }
+        foreach (['Date', 'Message-ID', 'MIME-Version', 'Content-Type', 'Content-Transfer-Encoding'] as $name) {
+            yield $name => [$name, 'the mailer writes itself'];
+        }
+        yield 'lowercase bcc' => ['bcc', "set the envelope's bcc instead"];
+        yield 'upper case MESSAGE-ID' => ['MESSAGE-ID', 'the mailer writes itself'];
+    }
+
+    /** A header named like one the message writes went out as a second copy, a Bcc one read by every recipient. */
+    #[Test]
+    #[DataProvider('reservedHeaders')]
+    public function a_custom_header_the_message_writes_itself_is_refused_before_anything_is_stored(string $name, string $advice): void
+    {
+        $envelope = $this->envelope(subject: 'x', text: 'y');
+        $envelope->headers = ['X-Campaign' => 'spring', $name => 'attacker@evil.example'];
+
+        $result = $this->service()->send($envelope, $this->now());
+
+        self::assertSame(MailDispatchStatus::Failed, $result->status);
+        self::assertSame('invalid_message', $result->errorCode);
+        self::assertStringContainsString("\"{$name}\"", (string) $result->errorMessage);
+        self::assertStringContainsString($advice, (string) $result->errorMessage);
+        self::assertSame(0, $this->messages->count(), 'nothing stored');
+        self::assertSame(0, $this->fake->count());
+    }
+
+    #[Test]
+    public function an_ordinary_custom_header_is_still_sent(): void
+    {
+        $envelope = $this->envelope(subject: 'x', text: 'y');
+        $envelope->headers = ['X-Campaign' => 'spring', 'List-Unsubscribe' => '<mailto:u@example.test>'];
+
+        $result = $this->service()->send($envelope, $this->now());
+
+        self::assertSame(MailDispatchStatus::Sent, $result->status);
+        self::assertSame(1, $this->fake->count());
+        self::assertSame(
+            ['X-Campaign' => 'spring', 'List-Unsubscribe' => '<mailto:u@example.test>'],
+            $this->fake->getLastMessage()?->headers,
+        );
+    }
+
+    /** Stored before reserved headers were refused, and resent at once: refused as the worker refuses it. */
+    #[Test]
+    public function a_stored_reserved_header_resent_at_once_is_an_invalid_message_not_a_config_error(): void
+    {
+        $this->messages->save(new MailMessage(
+            id: 'old-bcc', tenantId: null, status: 'sending', driver: 'fake', fromEmail: 'noreply@example.test', subject: 'Receipt',
+            to: [['email' => 'ada@example.test', 'name' => 'Ada']], textBody: 'Paid', idempotencyKey: 'old-bcc',
+            headers: ['Bcc' => 'attacker@evil.example'], updatedAt: new \DateTimeImmutable('-1 hour'),
+        ));
+        $envelope = $this->envelope(subject: 'Receipt', text: 'Paid');
+        $envelope->idempotencyKey = 'old-bcc';
+
+        $result = $this->service()->send($envelope, $this->now());
+
+        self::assertSame(MailDispatchStatus::Failed, $result->status);
+        self::assertSame('invalid_message', $result->errorCode);
+        self::assertStringContainsString('"Bcc"', (string) $result->errorMessage);
+        self::assertSame('failed', $this->messages->byId('old-bcc')?->getStatus());
+        self::assertSame('invalid_message', $this->messages->byId('old-bcc')?->getErrorCode());
+        self::assertSame(0, $this->fake->count(), 'nothing reached the transport');
     }
 
     #[Test]

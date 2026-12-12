@@ -100,6 +100,17 @@ final class MailService implements MailServiceInterface
             );
         }
 
+        // A header named like one the message writes went out twice, or as a
+        // Bcc header every recipient read.
+        $reserved = MimeBuilder::reservedHeaderProblem($envelope->headers);
+        if ($reserved !== null) {
+            return new MailDispatchResult(
+                status:       MailDispatchStatus::Failed,
+                errorCode:    MailErrorCode::InvalidMessage->value,
+                errorMessage: $reserved,
+            );
+        }
+
         // The inline limit was checked only at delivery, after the mail was
         // stored and queued, and failed there as a missing attachment.
         foreach ($envelope->attachments as $attachment) {
@@ -457,6 +468,25 @@ final class MailService implements MailServiceInterface
             'status' => MailMessageStatus::Sending->value,
             'lastAttemptAt' => new \DateTimeImmutable(),
         ]));
+
+        // A row stored before reserved headers were refused, resent now: the
+        // same invalid_message the worker gives it, not the builder's throw
+        // reported as a configuration error.
+        $reserved = MimeBuilder::reservedHeaderProblem($mailMessage->getHeaders());
+        if ($reserved !== null) {
+            $this->mailRepository->save($mailMessage->with([
+                'status' => MailMessageStatus::Failed->value,
+                'errorCode' => MailErrorCode::InvalidMessage->value,
+                'errorMessage' => $reserved,
+            ]));
+
+            return new MailDispatchResult(
+                status:       MailDispatchStatus::Failed,
+                messageId:    $messageId,
+                errorCode:    MailErrorCode::InvalidMessage->value,
+                errorMessage: $reserved,
+            );
+        }
 
         try {
             $resolvedAttachments = $this->attachmentResolver->resolve($attachmentRefs);
