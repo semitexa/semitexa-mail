@@ -363,6 +363,15 @@ final class MailWorker
             return;
         }
 
+        // A row stored before send() refused such a header fails here, once,
+        // rather than throwing from the MIME builder on every redelivery.
+        $reserved = MimeBuilder::reservedHeaderProblem($mailMessage->getHeaders());
+        if ($reserved !== null) {
+            $this->failMessage($mailMessage, MailErrorCode::InvalidMessage->value, $reserved);
+            $this->log("Refused '{$message->messageId}': {$reserved}", 'error');
+            return;
+        }
+
         $prepared              = new PreparedMailMessage();
         $prepared->messageId   = $message->messageId;
         $prepared->from        = new MailRecipient($mailMessage->getFromEmail(), $mailMessage->getFromName());

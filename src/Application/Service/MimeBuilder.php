@@ -33,8 +33,47 @@ final class MimeBuilder
         return ['headers' => $headers, 'body' => $body];
     }
 
+    /**
+     * Header names the message writes itself, lowercase, with the envelope
+     * field to set instead (null: the mailer writes it, nothing to set).
+     */
+    private const RESERVED_HEADERS = [
+        'from' => 'from', 'sender' => 'from', 'to' => 'to', 'cc' => 'cc', 'bcc' => 'bcc',
+        'reply-to' => 'replyTo', 'subject' => 'subject', 'date' => null, 'message-id' => null,
+        'mime-version' => null, 'content-type' => null, 'content-transfer-encoding' => null,
+    ];
+
+    /**
+     * Why a custom header cannot go out, or null. One named like a header the
+     * message writes went out as a second copy of it: a second From or
+     * Subject, or a "Bcc:" header every recipient could read.
+     *
+     * @param array<array-key, mixed> $headers
+     */
+    public static function reservedHeaderProblem(array $headers): ?string
+    {
+        foreach (array_keys($headers) as $name) {
+            $key = strtolower(trim((string) $name));
+            if (!array_key_exists($key, self::RESERVED_HEADERS)) {
+                continue;
+            }
+            $field = self::RESERVED_HEADERS[$key];
+
+            return $field === null
+                ? sprintf('The custom header "%s" is one the mailer writes itself: remove it.', $name)
+                : sprintf('The custom header "%s" is one the message writes itself: set the envelope\'s %s instead.', $name, $field);
+        }
+
+        return null;
+    }
+
     private function buildHeaders(PreparedMailMessage $message): string
     {
+        $reserved = self::reservedHeaderProblem($message->headers);
+        if ($reserved !== null) {
+            throw new \InvalidArgumentException($reserved);
+        }
+
         $lines = [];
         $lines[] = 'From: ' . $message->from->formatted();
         $lines[] = 'To: ' . $this->formatRecipientList($message->to);
