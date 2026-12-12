@@ -326,6 +326,32 @@ final class MailServiceTest extends TestCase
 
         self::assertSame(MailDispatchStatus::Sent, $result->status);
         self::assertSame(1, $this->fake->count());
+        self::assertSame(
+            ['X-Campaign' => 'spring', 'List-Unsubscribe' => '<mailto:u@example.test>'],
+            $this->fake->getLastMessage()?->headers,
+        );
+    }
+
+    /** Stored before reserved headers were refused, and resent at once: refused as the worker refuses it. */
+    #[Test]
+    public function a_stored_reserved_header_resent_at_once_is_an_invalid_message_not_a_config_error(): void
+    {
+        $this->messages->save(new MailMessage(
+            id: 'old-bcc', tenantId: null, status: 'sending', driver: 'fake', fromEmail: 'noreply@example.test', subject: 'Receipt',
+            to: [['email' => 'ada@example.test', 'name' => 'Ada']], textBody: 'Paid', idempotencyKey: 'old-bcc',
+            headers: ['Bcc' => 'attacker@evil.example'], updatedAt: new \DateTimeImmutable('-1 hour'),
+        ));
+        $envelope = $this->envelope(subject: 'Receipt', text: 'Paid');
+        $envelope->idempotencyKey = 'old-bcc';
+
+        $result = $this->service()->send($envelope, $this->now());
+
+        self::assertSame(MailDispatchStatus::Failed, $result->status);
+        self::assertSame('invalid_message', $result->errorCode);
+        self::assertStringContainsString('"Bcc"', (string) $result->errorMessage);
+        self::assertSame('failed', $this->messages->byId('old-bcc')?->getStatus());
+        self::assertSame('invalid_message', $this->messages->byId('old-bcc')?->getErrorCode());
+        self::assertSame(0, $this->fake->count(), 'nothing reached the transport');
     }
 
     #[Test]
