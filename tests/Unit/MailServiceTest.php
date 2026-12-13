@@ -1161,6 +1161,7 @@ final class MailServiceTest extends TestCase
     #[Test]
     public function an_ordinary_redelivery_that_cannot_be_held_back_is_still_delivered(): void
     {
+        // verify:accept-test-change revert of mail#33 for a redesign (two-round rule); the change and its tests are on wip/mail-redelivery-no-double-send
         $this->spyOnTheQueue();
         $id = $this->queuedMessage();
         $this->messages->save(($this->messages->byId($id) ?? self::fail('not stored'))->with(['status' => 'sending']));

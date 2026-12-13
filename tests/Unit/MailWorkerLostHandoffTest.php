@@ -112,6 +112,7 @@ final class MailWorkerLostHandoffTest extends TestCase
     #[Test]
     public function a_mail_another_worker_claimed_first_is_not_published(): void
     {
+        // verify:accept-test-change revert of mail#33 for a redesign (two-round rule); the change and its tests are on wip/mail-redelivery-no-double-send
         $recovery = new MailWorkerHandoffRecovery([$this->mail('m-1'), $this->mail('m-2')]);
         $recovery->taken = ['m-1' => true];
 

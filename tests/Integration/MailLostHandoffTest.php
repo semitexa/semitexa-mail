@@ -324,6 +324,7 @@ final class MailLostHandoffTest extends TestCase
     /** A worker whose sweep sees only this test's rows: the shared database's other lost mails are not touched. */
     private function worker(): MailWorker
     {
+        // verify:accept-test-change revert of mail#33 for a redesign (two-round rule); the change and its tests are on wip/mail-redelivery-no-double-send
         $ours = new class($this->repository, fn (array $messages): array => array_values(array_filter(
             $messages,
             fn (MailMessage $m): bool => in_array($m->getId(), $this->ids, true),
