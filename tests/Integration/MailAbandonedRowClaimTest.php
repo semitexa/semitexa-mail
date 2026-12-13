@@ -137,6 +137,62 @@ final class MailAbandonedRowClaimTest extends TestCase
         self::assertFalse($repository->claimForResend($row), 'taken once');
     }
 
+    /**
+     * A takeover copy read the row `sending`, and claimed it through the
+     * ordinary claim, which takes a `deferred` row too: the worker that held
+     * it (or another copy) had scheduled a retry in between, and the mail
+     * was sent beside that retry. The takeover claim takes a row only while
+     * it is still `sending` and abandoned, in one write.
+     */
+    #[Test]
+    public function a_takeover_takes_a_row_only_while_it_is_still_sending_and_abandoned(): void
+    {
+        $repository = new MailMessageRepository();
+        $utc = new \DateTimeZone('UTC');
+        $abandoned = $this->stored($repository, 'sending', '2001-01-01 00:00:00');
+        $held = $this->stored($repository, 'sending', (new \DateTimeImmutable('-14 minutes', $utc))->format('Y-m-d H:i:s'));
+        $deferred = $this->stored($repository, 'deferred', '2001-01-01 00:00:00');
+        $pending = $this->stored($repository, 'pending', '2001-01-01 00:00:00');
+        $sent = $this->stored($repository, 'sent', '2001-01-01 00:00:00');
+        $cutoff = new \DateTimeImmutable('-15 minutes');
+
+        self::assertTrue($repository->claimAbandonedSending($abandoned, $cutoff));
+        self::assertFalse($repository->claimAbandonedSending($abandoned, $cutoff), 'the second copy finds it taken');
+        $taken = $repository->findById($abandoned->getId());
+        self::assertSame('sending', $taken?->getStatus());
+        self::assertEqualsWithDelta(time(), $taken->getLastAttemptAt()?->getTimestamp(), 5);
+        self::assertFalse($repository->claimForSending($abandoned, $cutoff), 'and it is its new worker\'s: an ordinary redelivery does not take it either');
+        self::assertFalse($repository->claimAbandonedSending($held, $cutoff), 'a worker is still on it');
+        foreach ([$deferred, $pending, $sent] as $ended) {
+            self::assertFalse($repository->claimAbandonedSending($ended, $cutoff), "a {$ended->getStatus()} row is not taken over, however old");
+            self::assertSame($ended->getStatus(), $repository->findById($ended->getId())?->getStatus());
+        }
+    }
+
+    /** What the worker's sweep reads: tried or not, whatever the driver, the longest untouched first. */
+    #[Test]
+    public function the_mails_left_sending_past_the_takeover_window_are_listed(): void
+    {
+        $repository = new MailMessageRepository();
+        $utc = new \DateTimeZone('UTC');
+        $older = $this->stored($repository, 'sending', '2001-01-01 00:00:00');
+        $newer = $this->stored($repository, 'sending', (new \DateTimeImmutable('-16 minutes', $utc))->format('Y-m-d H:i:s'));
+        $this->stored($repository, 'sending', (new \DateTimeImmutable('-14 minutes', $utc))->format('Y-m-d H:i:s'));
+        $this->stored($repository, 'deferred', '2001-01-01 00:00:00');
+        $this->stored($repository, 'queued', '2001-01-01 00:00:00');
+        $cutoff = new \DateTimeImmutable('-15 minutes');
+        // The shared test database may hold other rows: keep this test's, in the order listed.
+        $ours = fn (): array => array_values(array_intersect(
+            array_map(static fn (MailMessage $m): string => $m->getId(), $repository->abandonedSending($cutoff, 500)),
+            $this->ids,
+        ));
+
+        self::assertSame([$older->getId(), $newer->getId()], $ours());
+
+        self::assertTrue($repository->claimAbandonedSending($older, $cutoff));
+        self::assertSame([$newer->getId()], $ours(), 'one taken over is its new worker\'s, and listed no more');
+    }
+
     private function stored(MailMessageRepository $repository, string $status, ?string $updatedAt): MailMessage
     {
         $row = $repository->save(new MailMessage(

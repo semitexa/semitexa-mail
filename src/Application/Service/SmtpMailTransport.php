@@ -33,7 +33,18 @@ final class SmtpMailTransport implements MailTransportInterface
 
     private const string TRUNCATED = ' … (truncated)';
 
-    public function __construct()
+    /**
+     * The whole conversation, connect to the last reply. A worker takes over
+     * a row left `sending` for MailService::ABANDONED_AFTER_SECONDS (900), so
+     * a delivery still running then is sent a second time; MAIL_TIMEOUT bounds
+     * one read, and a conversation is many reads.
+     */
+    public const int CONVERSATION_SECONDS = 600;
+
+    /** @var array<int, array{float, int}> socket id => [when its conversation ends, its read timeout] */
+    private array $sockets = [];
+
+    public function __construct(private readonly int $conversationSeconds = self::CONVERSATION_SECONDS)
     {
         $this->mimeBuilder = new MimeBuilder();
     }
@@ -46,6 +57,8 @@ final class SmtpMailTransport implements MailTransportInterface
     public function deliver(PreparedMailMessage $message, MailerConfig $config): MailTransportResult
     {
         $socket = null;
+        // From here, not from the connection: a slow connect counts too.
+        $endsAt = microtime(true) + $this->conversationSeconds;
         try {
             // Both before the connection: a bad MAIL_ENCRYPTION or a message
             // the builder refuses touched the network first, and could be
@@ -61,7 +74,7 @@ final class SmtpMailTransport implements MailTransportInterface
             $message = self::withAsciiDomains($message);
             $mime = $this->mimeBuilder->build($message);
 
-            $socket = $this->connect($config, $encryption);
+            $socket = $this->connect($config, $encryption, $endsAt);
             $this->readResponse($socket, 220);
 
             $ehlo = $this->sendEhlo($socket);
@@ -175,7 +188,7 @@ final class SmtpMailTransport implements MailTransportInterface
             // off at MAIL_TIMEOUT, a mail the server then accepted was sent
             // again. Without any reply the
             // outcome is unknown, and it is not sent again on its own.
-            stream_set_timeout($socket, max($config->timeoutSeconds, self::FINAL_REPLY_SECONDS));
+            $this->readTimeout($socket, max($config->timeoutSeconds, self::FINAL_REPLY_SECONDS));
             try {
                 $dataResponse = $this->readResponse($socket, 250);
             } catch (SmtpException $e) {
@@ -253,6 +266,7 @@ final class SmtpMailTransport implements MailTransportInterface
             );
         } finally {
             if (is_resource($socket)) {
+                unset($this->sockets[(int) $socket]);
                 fclose($socket);
             }
         }
@@ -261,7 +275,7 @@ final class SmtpMailTransport implements MailTransportInterface
     /**
      * @return resource
      */
-    private function connect(MailerConfig $config, ?string $encryption)
+    private function connect(MailerConfig $config, ?string $encryption, float $endsAt)
     {
         $protocol = $encryption === 'ssl' ? 'ssl' : 'tcp';
         $address = "{$protocol}://{$config->host}:{$config->port}";
@@ -280,7 +294,7 @@ final class SmtpMailTransport implements MailTransportInterface
             $address,
             $errno,
             $errstr,
-            $config->timeoutSeconds,
+            max(1, min($config->timeoutSeconds, (int) ceil($endsAt - microtime(true)))),
             STREAM_CLIENT_CONNECT,
             $context,
         );
@@ -295,7 +309,8 @@ final class SmtpMailTransport implements MailTransportInterface
             throw new SmtpException("Connection failed: {$reason} ({$errno})", 0, '');
         }
 
-        stream_set_timeout($socket, $config->timeoutSeconds);
+        $this->sockets[(int) $socket] = [$endsAt, $config->timeoutSeconds];
+        $this->readTimeout($socket, $config->timeoutSeconds);
 
         return $socket;
     }
@@ -343,6 +358,15 @@ final class SmtpMailTransport implements MailTransportInterface
         $this->sendCommand($socket, base64_encode($password), 235);
     }
 
+    /** @param resource $socket */
+    private function readTimeout($socket, int $seconds): void
+    {
+        if (isset($this->sockets[(int) $socket])) {
+            $this->sockets[(int) $socket][1] = $seconds;
+        }
+        stream_set_timeout($socket, $seconds);
+    }
+
     /**
      * @param resource $socket
      */
@@ -359,6 +383,15 @@ final class SmtpMailTransport implements MailTransportInterface
     {
         $response = '';
         while (true) {
+            // No read may wait past the conversation's end.
+            [$endsAt, $readSeconds] = $this->sockets[(int) $socket] ?? [INF, 0];
+            $left = $endsAt - microtime(true);
+            if ($left <= 0) {
+                throw new SmtpException("No reply within the {$this->conversationSeconds} s a whole SMTP conversation may take", 0, $response);
+            }
+            if ($left < $readSeconds) {
+                stream_set_timeout($socket, max(1, (int) ceil($left)));
+            }
             $line = fgets($socket, 4096);
             if ($line === false) {
                 throw new SmtpException('Connection lost reading response', 0, $response);
