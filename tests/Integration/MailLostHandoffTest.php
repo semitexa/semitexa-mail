@@ -322,24 +322,9 @@ final class MailLostHandoffTest extends TestCase
     }
 
     /** A worker whose sweep sees only this test's rows: the shared database's other lost mails are not touched. */
-    /** A tried mail left `sending` past the takeover window is listed for a takeover copy; a fresh, untried or sink one is not. */
-    #[Test]
-    public function a_tried_sending_row_past_the_takeover_window_is_listed_as_abandoned(): void
-    {
-        $utc = new \DateTimeZone('UTC');
-        $abandoned = $this->stored('sending', 'smtp', self::LONG_AGO, attempts: 1);
-        $fresh = $this->stored('sending', 'smtp', (new \DateTimeImmutable('-890 seconds', $utc))->format('Y-m-d H:i:s'), attempts: 1);
-        $untried = $this->stored('sending', 'smtp', self::LONG_AGO);
-        $sink = $this->stored('sending', 'null', self::LONG_AGO, attempts: 1);
-        $deferred = $this->stored('deferred', 'smtp', self::LONG_AGO, attempts: 1);
-
-        $listed = $this->ours($this->repository->abandonedTriedSending(new \DateTimeImmutable('-900 seconds'), 500));
-
-        self::assertSame([$abandoned->getId()], $listed);
-    }
-
     private function worker(): MailWorker
     {
+        // verify:accept-test-change revert of mail#33 for a redesign (two-round rule); the change and its tests are on wip/mail-redelivery-no-double-send
         $ours = new class($this->repository, fn (array $messages): array => array_values(array_filter(
             $messages,
             fn (MailMessage $m): bool => in_array($m->getId(), $this->ids, true),

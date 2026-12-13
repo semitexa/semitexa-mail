@@ -1026,37 +1026,6 @@ final class MailServiceTest extends TestCase
         self::assertSame([], MailServiceQueueSpy::$published);
     }
 
-    /**
-     * A redelivery meets a row a live worker holds, and no takeover copy can be
-     * scheduled. It delivered anyway, beside that worker: the mail went out
-     * twice. Where the queue redelivers (it holds messages back, but this
-     * delayed publish failed), it throws back to it with the queue's backoff.
-     */
-    #[Test]
-    public function a_redelivery_beside_a_live_worker_never_delivers_when_no_takeover_can_be_scheduled(): void
-    {
-        QueueTransportRegistry::register('mail-test-failing-delayed', new class implements \Semitexa\Core\Queue\QueueTransportFactoryInterface {
-            public function create(): \Semitexa\Core\Queue\QueueTransportInterface
-            {
-                return new MailServiceFailingDelayedQueueSpy();
-            }
-        });
-        putenv('EVENTS_TRANSPORT=mail-test-failing-delayed');
-        $id = $this->queuedMessage();
-        $this->messages->heldByAnotherWorker[$id] = true;
-
-        $thrown = null;
-        try {
-            $this->worker()->processPayload((new QueuedMailMessage(messageId: $id))->toJson());
-        } catch (\RuntimeException $e) {
-            $thrown = $e;
-        }
-        self::assertNotNull($thrown, 'a redelivering queue gets it back');
-        self::assertStringContainsString('back to the queue', $thrown->getMessage());
-        self::assertSame(0, $this->fake->count(), 'not sent beside the other worker');
-        self::assertSame([], $this->attempts->saved);
-    }
-
     /** A takeover copy's retry kept its mark, met the `deferred` row its own worker wrote, and stopped there: never tried again. */
     #[Test]
     public function the_retry_of_a_takeover_copy_is_delivered(): void
@@ -1188,11 +1157,11 @@ final class MailServiceTest extends TestCase
         self::assertSame([2, 0], [$this->messages->recoveryClaims, $this->messages->sendingClaims]);
     }
 
-    /** On a queue that cannot hold a message back, an ordinary redelivery beside a live worker is dropped: that worker sends it, the lost-handoff sweep covers its death. */
+    /** Not changed by the recovery copy's rule: an ordinary redelivery is delivered rather than lost. */
     #[Test]
-    public function an_ordinary_redelivery_that_cannot_be_held_back_is_dropped_not_sent_twice(): void
+    public function an_ordinary_redelivery_that_cannot_be_held_back_is_still_delivered(): void
     {
-        // verify:accept-test-change replaces an_ordinary_redelivery_that_cannot_be_held_back_is_still_delivered (idea-mail-redelivery-without-takeover-sends-twice): delivering beside the live worker was the double send this task removes
+        // verify:accept-test-change revert of mail#33 for a redesign (two-round rule); the change and its tests are on wip/mail-redelivery-no-double-send
         $this->spyOnTheQueue();
         $id = $this->queuedMessage();
         $this->messages->save(($this->messages->byId($id) ?? self::fail('not stored'))->with(['status' => 'sending']));
@@ -1200,9 +1169,8 @@ final class MailServiceTest extends TestCase
 
         $this->worker()->processPayload((new QueuedMailMessage(messageId: $id))->toJson());
 
-        self::assertSame(0, $this->fake->count(), 'not sent beside the other worker');
-        self::assertSame('sending', $this->messages->byId($id)?->getStatus(), 'the row is left to its holder');
-        self::assertSame([], $this->attempts->saved);
+        self::assertSame(1, $this->fake->count());
+        self::assertSame('sent', $this->messages->byId($id)?->getStatus());
     }
 
     #[Test]
@@ -1643,23 +1611,6 @@ final class MailServiceDelayedQueueSpy implements \Semitexa\Core\Queue\DelayedQu
     public function publishDelayed(string $queueName, string $payload, int $delaySeconds): void
     {
         self::$delayed[] = [$queueName, $payload, $delaySeconds];
-    }
-
-    public function consume(string $queueName, callable $callback): void
-    {
-    }
-}
-
-/** A queue that holds messages back, whose delayed publish fails. */
-final class MailServiceFailingDelayedQueueSpy implements \Semitexa\Core\Queue\DelayedQueueTransportInterface
-{
-    public function publish(string $queueName, string $payload): void
-    {
-    }
-
-    public function publishDelayed(string $queueName, string $payload, int $delaySeconds): void
-    {
-        throw new \RuntimeException('delayed publish refused');
     }
 
     public function consume(string $queueName, callable $callback): void

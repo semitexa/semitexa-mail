@@ -10,7 +10,6 @@ use Semitexa\Mail\Application\Db\MySQL\Model\MailMessageResource;
 use Semitexa\Mail\Application\Service\MailService;
 use Semitexa\Mail\Domain\Model\MailMessage;
 use Semitexa\Mail\Domain\Contract\MailRepositoryInterface;
-use Semitexa\Mail\Domain\Contract\MailAbandonedSendingInterface;
 use Semitexa\Mail\Domain\Contract\MailHandoffRecoveryInterface;
 use Semitexa\Mail\Domain\Contract\MailRecoveryClaimInterface;
 use Semitexa\Mail\Domain\Contract\MailRecoveryInterface;
@@ -26,7 +25,7 @@ use Semitexa\Orm\Query\SystemScopeToken;
 use Semitexa\Orm\Repository\DomainRepository;
 
 #[SatisfiesRepositoryContract(of: MailRepositoryInterface::class)]
-class MailMessageRepository implements MailRepositoryInterface, MailRetentionInterface, MailRecoveryInterface, MailSendingClaimInterface, MailOutcomeGuardInterface, MailResendClaimInterface, MailHandoffRecoveryInterface, MailRecoveryClaimInterface, MailAbandonedSendingInterface
+class MailMessageRepository implements MailRepositoryInterface, MailRetentionInterface, MailRecoveryInterface, MailSendingClaimInterface, MailOutcomeGuardInterface, MailResendClaimInterface, MailHandoffRecoveryInterface, MailRecoveryClaimInterface
 {
     #[InjectAsReadonly]
     protected OrmManager $orm;
@@ -230,27 +229,6 @@ class MailMessageRepository implements MailRepositoryInterface, MailRetentionInt
             // than one batch holds kept every later lost mail out for good.
             'SELECT id FROM mail_messages WHERE ' . self::LOST_HANDOFF . ' ORDER BY updated_at, id LIMIT ' . max(1, min($limit, 500)),
             self::untouched($untouchedSince),
-        )->rows, 'id');
-
-        $out = [];
-        foreach ($ids as $id) {
-            $message = is_string($id) ? $this->system()->findById(Uuid7::fromBytes($id)) : null;
-            if ($message instanceof MailMessage) {
-                $out[] = $message;
-            }
-        }
-
-        return $out;
-    }
-
-    public function abandonedTriedSending(\DateTimeImmutable $abandonedBefore, int $limit): array
-    {
-        $ids = array_column($this->orm()->getQueryAdapter()->execute(
-            "SELECT id FROM mail_messages
-             WHERE status = 'sending' AND updated_at < :abandoned AND driver <> 'null'
-               AND EXISTS (SELECT 1 FROM mail_attempts a WHERE a.mail_message_id = mail_messages.id)
-             ORDER BY updated_at, id LIMIT " . max(1, min($limit, 500)),
-            ['abandoned' => $abandonedBefore->setTimezone(new \DateTimeZone('UTC'))->format('Y-m-d H:i:s')],
         )->rows, 'id');
 
         $out = [];

@@ -14,7 +14,6 @@ use Semitexa\Mail\Domain\Model\MailAttempt;
 use Semitexa\Mail\Domain\Model\MailMessage;
 use Semitexa\Mail\Domain\Model\SensitiveMailBodies;
 use Semitexa\Mail\Domain\Contract\MailAttemptRepositoryInterface;
-use Semitexa\Mail\Domain\Contract\MailAbandonedSendingInterface;
 use Semitexa\Mail\Domain\Contract\MailHandoffRecoveryInterface;
 use Semitexa\Mail\Domain\Contract\MailRetentionInterface;
 use Semitexa\Mail\Domain\Contract\MailOutcomeGuardInterface;
@@ -261,38 +260,8 @@ final class MailWorker
             if ($published > 0) {
                 $this->log("Published {$published} unattempted mail(s) again: untouched for {$minutes} minutes.");
             }
-            $this->sweepAbandonedTriedSending($until);
         } catch (\Throwable $e) {
             $this->log("Mail lost-handoff sweep failed: {$e->getMessage()}", 'warning');
-        }
-    }
-
-    /**
-     * A tried mail whose worker died on its retry: `sending` past the takeover
-     * window, its queue message possibly spent, skipped by the lost-handoff
-     * list. A takeover copy each; claimForSending lets one of several send.
-     */
-    private function sweepAbandonedTriedSending(float $until): void
-    {
-        if (!$this->handoffRecovery instanceof MailAbandonedSendingInterface) {
-            return;
-        }
-        $abandonedBefore = new \DateTimeImmutable('-' . MailService::ABANDONED_AFTER_SECONDS . ' seconds');
-        $published = 0;
-        foreach ($this->handoffRecovery->abandonedTriedSending($abandonedBefore, self::LOST_HANDOFF_SWEEP_LIMIT) as $abandoned) {
-            if (microtime(true) >= $until) {
-                break;
-            }
-            try {
-                $queue = $this->configResolver->resolve($abandoned->getTenantId(), $abandoned->getMailerKey())->queue;
-                MailService::publishHandoff($abandoned->getId(), $queue, takeoverOnly: true);
-                $published++;
-            } catch (\Throwable $e) {
-                $this->log("Could not publish a takeover copy of abandoned mail '{$abandoned->getId()}': {$e->getMessage()}", 'warning');
-            }
-        }
-        if ($published > 0) {
-            $this->log("Published a takeover copy of {$published} abandoned mail(s): tried before, then left `sending`.");
         }
     }
 
@@ -358,16 +327,11 @@ final class MailWorker
                 $this->log("Mail message '{$message->messageId}' is being sent by another worker — looking again later.", 'info');
                 return;
             }
-            // No takeover copy could be scheduled; delivering here sent the mail
-            // twice. A transport that holds messages back (NATS, the database
-            // queue) catches the throw and naks with a backoff; one that cannot
-            // drops this copy. A holder that died is found by the sweeps.
-            if ($this->transportRedelivers()) {
-                throw new \RuntimeException("Mail message '{$message->messageId}' is being sent by another worker and could not be looked at again later; back to the queue.");
-            }
-            $this->log("Mail message '{$message->messageId}' is being sent by another worker and this queue cannot hold it back — dropping this copy; that worker sends it.", 'warning');
-
-            return;
+            // A transport that cannot hold it back (or whose delayed publish
+            // failed): delivered as before rather than lost, at the risk of a
+            // second delivery beside the worker holding the row. That is how
+            // an ordinary redelivery was handled before recovery copies
+            // existed, and is not changed with them.
         }
         if (!$this->saveOutcomeUnlessSent($mailMessage)) {
             $this->log("Mail message '{$message->messageId}' already sent — skipping.", 'info');
@@ -582,16 +546,6 @@ final class MailWorker
         $this->log("Mail message '{$message->messageId}' is not waiting untried ({$mailMessage->getStatus()} when read) — skipping the recovery copy.", 'info');
 
         return false;
-    }
-
-    /** Whether the transport brings back a message whose handler threw: one that can hold messages back does (nak or release). */
-    private function transportRedelivers(): bool
-    {
-        try {
-            return QueueTransportRegistry::create($this->currentTransport ?? QueueConfig::defaultTransport()) instanceof DelayedQueueTransportInterface;
-        } catch (\Throwable) {
-            return false;
-        }
     }
 
     /** The same queue message again, its attempts and queuedAt unchanged, $delay seconds later. */
