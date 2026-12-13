@@ -308,7 +308,8 @@ final class MailServiceTest extends TestCase
     #[Test]
     public function international_dotless_and_literal_addresses_are_sent(): void
     {
-        foreach (['user@пошта.укр', 'user@xn--80a1acn3a.xn--j1amh', 'андрій@example.test', 'root@localhost', 'ops@[10.0.0.1]'] as $address) {
+        // 32 x ß is 64 ASCII characters under transitional IDNA (ss...), past a label's limit; nontransitional keeps it valid.
+        foreach (['user@' . str_repeat('ß', 32) . '.de', 'user@пошта.укр', 'user@xn--80a1acn3a.xn--j1amh', 'андрій@example.test', 'root@localhost', 'ops@[10.0.0.1]'] as $address) {
             $envelope = $this->envelope(subject: 'x', text: 'y');
             $envelope->to = [new MailRecipient($address)];
 

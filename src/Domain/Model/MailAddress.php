@@ -7,7 +7,8 @@ namespace Semitexa\Mail\Domain\Model;
 /**
  * Whether a string is an email address a mail can be sent to.
  *
- * A non-ASCII domain is converted to its ASCII form (IDNA) first; the local
+ * A non-ASCII domain is converted to its ASCII form (IDNA, as the transport
+ * converts it) first; the local
  * part may stay Unicode (SMTPUTF8). A dotless domain such as `localhost` or
  * `mailpit` is accepted in every environment: dev mail catchers and the
  * framework's own default sender (noreply@localhost) use one, and whether it
@@ -57,8 +58,8 @@ final class MailAddress
         $domain = substr($address, $at + 1);
 
         if (!str_starts_with($domain, '[') && preg_match('/[^\x00-\x7F]/', $domain) === 1) {
-            $ascii = function_exists('idn_to_ascii') ? idn_to_ascii($domain, IDNA_DEFAULT, INTL_IDNA_VARIANT_UTS46) : false;
-            if ($ascii === false) {
+            $ascii = self::asciiDomain($domain);
+            if ($ascii === null) {
                 return 'its domain is not a valid international domain name';
             }
             $domain = $ascii;
@@ -71,5 +72,23 @@ final class MailAddress
         return filter_var($local . '@' . $domain, FILTER_VALIDATE_EMAIL, FILTER_FLAG_EMAIL_UNICODE) === false
             ? 'it is not an email address'
             : null;
+    }
+
+    /**
+     * The domain the transport delivers to: the same nontransitional UTS #46
+     * conversion as SmtpMailTransport, so `ß` stays `ß` rather than `ss`.
+     * Without the intl extension the transport sends the domain as it is, so
+     * only its shape is checked here: dot-separated labels with no space,
+     * `@` or bracket, standing in for one valid ASCII domain.
+     */
+    private static function asciiDomain(string $domain): ?string
+    {
+        if (function_exists('idn_to_ascii')) {
+            $ascii = idn_to_ascii($domain, IDNA_NONTRANSITIONAL_TO_ASCII, INTL_IDNA_VARIANT_UTS46);
+
+            return $ascii === false ? null : $ascii;
+        }
+
+        return preg_match('/^[^\s.@\[\]]+(?:\.[^\s.@\[\]]+)*$/u', $domain) === 1 ? 'idn.test' : null;
     }
 }
