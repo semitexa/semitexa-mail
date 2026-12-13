@@ -327,11 +327,19 @@ final class MailWorker
                 $this->log("Mail message '{$message->messageId}' is being sent by another worker — looking again later.", 'info');
                 return;
             }
-            // A transport that cannot hold it back (or whose delayed publish
-            // failed): delivered as before rather than lost, at the risk of a
-            // second delivery beside the worker holding the row. That is how
-            // an ordinary redelivery was handled before recovery copies
-            // existed, and is not changed with them.
+            // No takeover copy could be scheduled. This used to deliver anyway,
+            // beside the live worker holding the row: the mail went out twice.
+            // A transport that redelivers (NATS, the database queue: they nak
+            // with a backoff) gets a throw and brings it back later. One that
+            // cannot hold a message back (the in-memory queue) drops this copy:
+            // the holder sends it, and if the holder died, the sweep of lost
+            // handoffs finds the `sending` row and publishes a recovery copy.
+            if ($this->transportRedelivers()) {
+                throw new \RuntimeException("Mail message '{$message->messageId}' is being sent by another worker and could not be looked at again later; back to the queue.");
+            }
+            $this->log("Mail message '{$message->messageId}' is being sent by another worker and this queue cannot hold it back — dropping this copy; the lost-handoff sweep recovers it if that worker died.", 'warning');
+
+            return;
         }
         if (!$this->saveOutcomeUnlessSent($mailMessage)) {
             $this->log("Mail message '{$message->messageId}' already sent — skipping.", 'info');
@@ -546,6 +554,16 @@ final class MailWorker
         $this->log("Mail message '{$message->messageId}' is not waiting untried ({$mailMessage->getStatus()} when read) — skipping the recovery copy.", 'info');
 
         return false;
+    }
+
+    /** Whether the transport brings back a message whose handler threw: one that can hold messages back does (nak or release). */
+    private function transportRedelivers(): bool
+    {
+        try {
+            return QueueTransportRegistry::create($this->currentTransport ?? QueueConfig::defaultTransport()) instanceof DelayedQueueTransportInterface;
+        } catch (\Throwable) {
+            return false;
+        }
     }
 
     /** The same queue message again, its attempts and queuedAt unchanged, $delay seconds later. */
