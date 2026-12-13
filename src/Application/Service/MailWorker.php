@@ -14,6 +14,7 @@ use Semitexa\Mail\Domain\Model\MailAttempt;
 use Semitexa\Mail\Domain\Model\MailMessage;
 use Semitexa\Mail\Domain\Model\SensitiveMailBodies;
 use Semitexa\Mail\Domain\Contract\MailAttemptRepositoryInterface;
+use Semitexa\Mail\Domain\Contract\MailAbandonedSendingInterface;
 use Semitexa\Mail\Domain\Contract\MailHandoffRecoveryInterface;
 use Semitexa\Mail\Domain\Contract\MailRetentionInterface;
 use Semitexa\Mail\Domain\Contract\MailOutcomeGuardInterface;
@@ -124,6 +125,11 @@ final class MailWorker
             return;
         }
 
+        // Only here to wake the worker: the sweeps run after it, in processPayload().
+        if (MailSweepWakeUp::is($data)) {
+            return;
+        }
+
         if (($data['type'] ?? '') !== QueuedMailMessage::TYPE) {
             $type = is_array($data) && is_scalar($data['type'] ?? null) ? (string) $data['type'] : '(none)';
             $this->log("Unexpected message type '{$type}' on mail queue — skipping.", 'warning');
@@ -205,6 +211,12 @@ final class MailWorker
         }
     }
 
+    /** The repository's list and claim of abandoned `sending` mails; null for a project's own repository without them. */
+    private function abandoned(): ?MailAbandonedSendingInterface
+    {
+        return $this->handoffRecovery instanceof MailAbandonedSendingInterface ? $this->handoffRecovery : null;
+    }
+
     /**
      * A publish can vanish after it returned: the mail sits `queued` or
      * `pending` with no attempt, and nothing sent it again. So can the only
@@ -217,16 +229,28 @@ final class MailWorker
      * left alone for another window. The first message may only be late (a
      * backlog in a durable broker): the copy is marked, and delivers only
      * while the mail is still untried.
+     *
+     * Then the mails a dead worker left `sending`, whose queue message may be
+     * gone as well (redelivered until the queue gave up, or dropped beside
+     * that worker while it lived): past the takeover window each is taken
+     * over and sent here, as a takeover copy read from the queue would be.
+     * The claim lets one worker have it and marks it changed.
      */
     private function sweepLostHandoffs(): void
     {
         $minutes = (int) Environment::getEnvValue('MAIL_LOST_HANDOFF_MINUTES', '15');
-        // Without the recovery claim no worker could take a copy: none is published.
-        if ($this->handoffRecovery === null || !$this->mailRepository instanceof MailRecoveryClaimInterface
-            || $minutes <= 0 || time() < $this->nextHandoffSweepAt) {
+        if ($this->handoffRecovery === null || time() < $this->nextHandoffSweepAt) {
             return;
         }
         $this->nextHandoffSweepAt = time() + self::LOST_HANDOFF_SWEEP_SECONDS;
+        // A little past the interval: read before a sweep is due, it starts none, and nothing follows it.
+        $unwoken = $this->currentQueue === null ? null
+            : MailSweepWakeUp::leave($this->currentTransport ?? QueueConfig::defaultTransport(), $this->currentQueue, self::LOST_HANDOFF_SWEEP_SECONDS + 5);
+        if ($unwoken !== null) {
+            // Due again soon: a wake-up still on its way then starts a sweep, and that one leaves the next.
+            $this->nextHandoffSweepAt = time() + 60;
+            $this->log("Could not schedule the next mail sweep: {$unwoken}", 'warning');
+        }
 
         try {
             // Without async events a send delivers in its own process and
@@ -238,7 +262,9 @@ final class MailWorker
             $published = 0;
             // About two seconds: the rest waits for the next sweep.
             $until = microtime(true) + 2.0;
-            foreach ($this->handoffRecovery->lostHandoffs($cutoff, self::LOST_HANDOFF_SWEEP_LIMIT) as $lost) {
+            // Without the recovery claim no worker could take a copy: none is published.
+            $recover = $minutes > 0 && $this->mailRepository instanceof MailRecoveryClaimInterface;
+            foreach ($recover ? $this->handoffRecovery->lostHandoffs($cutoff, self::LOST_HANDOFF_SWEEP_LIMIT) : [] as $lost) {
                 if (microtime(true) >= $until) {
                     break;
                 }
@@ -259,6 +285,14 @@ final class MailWorker
             }
             if ($published > 0) {
                 $this->log("Published {$published} unattempted mail(s) again: untouched for {$minutes} minutes.");
+            }
+            $until = microtime(true) + 2.0;
+            $abandonedBefore = new \DateTimeImmutable('-' . MailService::ABANDONED_AFTER_SECONDS . ' seconds');
+            foreach ($this->abandoned()?->abandonedSending($abandonedBefore, self::LOST_HANDOFF_SWEEP_LIMIT) ?? [] as $abandoned) {
+                if (microtime(true) >= $until) {
+                    break;
+                }
+                $this->processPayloadNow((new QueuedMailMessage(messageId: $abandoned->getId(), takeoverOnly: true))->toJson());
             }
         } catch (\Throwable $e) {
             $this->log("Mail lost-handoff sweep failed: {$e->getMessage()}", 'warning');
@@ -310,11 +344,25 @@ final class MailWorker
             'status' => MailMessageStatus::Sending->value,
             'lastAttemptAt' => new \DateTimeImmutable(),
         ]);
-        // Not a recovery copy: its one claim is made above.
-        if (!$message->recoveryOnly && $this->mailRepository instanceof MailSendingClaimInterface
-            && !$this->mailRepository->claimForSending($mailMessage, new \DateTimeImmutable('-' . MailService::ABANDONED_AFTER_SECONDS . ' seconds'))) {
-            if ($this->mailRepository->findById($message->messageId)?->getStatus() === MailMessageStatus::Sent->value) {
+        $abandonedBefore = new \DateTimeImmutable('-' . MailService::ABANDONED_AFTER_SECONDS . ' seconds');
+        $abandoned = $this->abandoned();
+        // A recovery copy made its claim above. A takeover copy takes only a
+        // row still abandoned, in one write: claimForSending takes `deferred`
+        // too, a mail whose retry was scheduled since the read above.
+        $claimed = match (true) {
+            $message->recoveryOnly => true,
+            $message->takeoverOnly && $abandoned !== null => $abandoned->claimAbandonedSending($mailMessage, $abandonedBefore),
+            $this->mailRepository instanceof MailSendingClaimInterface => $this->mailRepository->claimForSending($mailMessage, $abandonedBefore),
+            default => true,
+        };
+        if (!$claimed) {
+            $status = $this->mailRepository->findById($message->messageId)?->getStatus();
+            if ($status === MailMessageStatus::Sent->value) {
                 $this->log("Mail message '{$message->messageId}' already sent — skipping.", 'info');
+                return;
+            }
+            if ($message->takeoverOnly && $status !== MailMessageStatus::Sending->value) {
+                $this->log("Mail message '{$message->messageId}' was finished by the worker that held it (" . ($status ?? 'gone') . ') — skipping.', 'info');
                 return;
             }
             // Another worker is on it — or was, and died: a redelivery comes
@@ -327,11 +375,16 @@ final class MailWorker
                 $this->log("Mail message '{$message->messageId}' is being sent by another worker — looking again later.", 'info');
                 return;
             }
-            // A transport that cannot hold it back (or whose delayed publish
-            // failed): delivered as before rather than lost, at the risk of a
-            // second delivery beside the worker holding the row. That is how
-            // an ordinary redelivery was handled before recovery copies
-            // existed, and is not changed with them.
+            // No copy could be held back (the transport cannot, or its delayed
+            // publish failed). Delivered here, the mail went out twice, beside
+            // the worker holding the row: this copy is dropped. If that worker
+            // is dead the row stays `sending`, and the sweep takes it over.
+            if ($abandoned !== null) {
+                $this->log("Mail message '{$message->messageId}' is being sent by another worker and cannot be looked at again later — dropping this copy.", 'warning');
+                return;
+            }
+            // A project's own repository lists no abandoned mail, and a dropped
+            // one were lost: delivered as before, a second delivery risked.
         }
         if (!$this->saveOutcomeUnlessSent($mailMessage)) {
             $this->log("Mail message '{$message->messageId}' already sent — skipping.", 'info');

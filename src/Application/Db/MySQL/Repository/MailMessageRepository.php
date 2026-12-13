@@ -10,6 +10,7 @@ use Semitexa\Mail\Application\Db\MySQL\Model\MailMessageResource;
 use Semitexa\Mail\Application\Service\MailService;
 use Semitexa\Mail\Domain\Model\MailMessage;
 use Semitexa\Mail\Domain\Contract\MailRepositoryInterface;
+use Semitexa\Mail\Domain\Contract\MailAbandonedSendingInterface;
 use Semitexa\Mail\Domain\Contract\MailHandoffRecoveryInterface;
 use Semitexa\Mail\Domain\Contract\MailRecoveryClaimInterface;
 use Semitexa\Mail\Domain\Contract\MailRecoveryInterface;
@@ -25,7 +26,7 @@ use Semitexa\Orm\Query\SystemScopeToken;
 use Semitexa\Orm\Repository\DomainRepository;
 
 #[SatisfiesRepositoryContract(of: MailRepositoryInterface::class)]
-class MailMessageRepository implements MailRepositoryInterface, MailRetentionInterface, MailRecoveryInterface, MailSendingClaimInterface, MailOutcomeGuardInterface, MailResendClaimInterface, MailHandoffRecoveryInterface, MailRecoveryClaimInterface
+class MailMessageRepository implements MailRepositoryInterface, MailRetentionInterface, MailRecoveryInterface, MailSendingClaimInterface, MailOutcomeGuardInterface, MailResendClaimInterface, MailHandoffRecoveryInterface, MailRecoveryClaimInterface, MailAbandonedSendingInterface
 {
     #[InjectAsReadonly]
     protected OrmManager $orm;
@@ -231,6 +232,44 @@ class MailMessageRepository implements MailRepositoryInterface, MailRetentionInt
             self::untouched($untouchedSince),
         )->rows, 'id');
 
+        return $this->byIds($ids);
+    }
+
+    public function abandonedSending(\DateTimeImmutable $abandonedBefore, int $limit): array
+    {
+        return $this->byIds(array_column($this->orm()->getQueryAdapter()->execute(
+            // The longest untouched first: a takeover touches the row, so one that
+            // fails again goes to the back.
+            "SELECT id FROM mail_messages WHERE status = 'sending' AND updated_at < :abandoned ORDER BY updated_at, id LIMIT " . max(1, min($limit, 500)),
+            ['abandoned' => $abandonedBefore->setTimezone(new \DateTimeZone('UTC'))->format('Y-m-d H:i:s')],
+        )->rows, 'id'));
+    }
+
+    public function claimAbandonedSending(MailMessage $message, \DateTimeImmutable $abandonedBefore): bool
+    {
+        $utc = new \DateTimeZone('UTC');
+        $now = (new \DateTimeImmutable('now', $utc))->format('Y-m-d H:i:s');
+
+        // One write, and `sending` only: read first, a row its worker had
+        // deferred in between (the retry on its way) was taken and sent.
+        return $this->orm()->getQueryAdapter()->execute(
+            "UPDATE mail_messages SET last_attempt_at = :now_attempt, updated_at = :now
+             WHERE id = :id AND status = 'sending' AND updated_at < :abandoned",
+            [
+                'now_attempt' => $now,
+                'now' => $now,
+                'abandoned' => $abandonedBefore->setTimezone($utc)->format('Y-m-d H:i:s'),
+                'id' => Uuid7::toBytes($message->getId()),
+            ],
+        )->rowCount === 1;
+    }
+
+    /**
+     * @param list<mixed> $ids binary ids, in the order to return
+     * @return list<MailMessage>
+     */
+    private function byIds(array $ids): array
+    {
         $out = [];
         foreach ($ids as $id) {
             $message = is_string($id) ? $this->system()->findById(Uuid7::fromBytes($id)) : null;
