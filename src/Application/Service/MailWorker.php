@@ -292,9 +292,8 @@ final class MailWorker
                 if (microtime(true) >= $until) {
                     break;
                 }
-                // Its tries so far count against the retries: the dead worker's payload is gone.
-                $tried = $this->attemptRepository->countByMessageId($abandoned->getId());
-                $this->processPayloadNow((new QueuedMailMessage(messageId: $abandoned->getId(), attempts: $tried, takeoverOnly: true))->toJson());
+                // A fresh retry budget (the count went with the payload; mail_attempts spans resends): extra tries, never a second send.
+                $this->processPayloadNow((new QueuedMailMessage(messageId: $abandoned->getId(), takeoverOnly: true))->toJson());
             }
         } catch (\Throwable $e) {
             $this->log("Mail lost-handoff sweep failed: {$e->getMessage()}", 'warning');

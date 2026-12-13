@@ -57,6 +57,8 @@ final class SmtpMailTransport implements MailTransportInterface
     public function deliver(PreparedMailMessage $message, MailerConfig $config): MailTransportResult
     {
         $socket = null;
+        // From here, not from the connection: a slow connect counts too.
+        $endsAt = microtime(true) + $this->conversationSeconds;
         try {
             // Both before the connection: a bad MAIL_ENCRYPTION or a message
             // the builder refuses touched the network first, and could be
@@ -72,7 +74,7 @@ final class SmtpMailTransport implements MailTransportInterface
             $message = self::withAsciiDomains($message);
             $mime = $this->mimeBuilder->build($message);
 
-            $socket = $this->connect($config, $encryption);
+            $socket = $this->connect($config, $encryption, $endsAt);
             $this->readResponse($socket, 220);
 
             $ehlo = $this->sendEhlo($socket);
@@ -273,7 +275,7 @@ final class SmtpMailTransport implements MailTransportInterface
     /**
      * @return resource
      */
-    private function connect(MailerConfig $config, ?string $encryption)
+    private function connect(MailerConfig $config, ?string $encryption, float $endsAt)
     {
         $protocol = $encryption === 'ssl' ? 'ssl' : 'tcp';
         $address = "{$protocol}://{$config->host}:{$config->port}";
@@ -292,7 +294,7 @@ final class SmtpMailTransport implements MailTransportInterface
             $address,
             $errno,
             $errstr,
-            min($config->timeoutSeconds, $this->conversationSeconds),
+            max(1, min($config->timeoutSeconds, (int) ceil($endsAt - microtime(true)))),
             STREAM_CLIENT_CONNECT,
             $context,
         );
@@ -307,7 +309,7 @@ final class SmtpMailTransport implements MailTransportInterface
             throw new SmtpException("Connection failed: {$reason} ({$errno})", 0, '');
         }
 
-        $this->sockets[(int) $socket] = [microtime(true) + $this->conversationSeconds, $config->timeoutSeconds];
+        $this->sockets[(int) $socket] = [$endsAt, $config->timeoutSeconds];
         $this->readTimeout($socket, $config->timeoutSeconds);
 
         return $socket;
