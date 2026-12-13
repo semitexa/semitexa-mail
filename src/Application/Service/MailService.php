@@ -427,10 +427,10 @@ final class MailService implements MailServiceInterface
      * mail again with what the first send published, marked $recoveryOnly so
      * a worker delivers it only while the mail is still untried.
      */
-    public static function publishHandoff(string $messageId, string $queueName, bool $recoveryOnly = false): void
+    public static function publishHandoff(string $messageId, string $queueName, bool $recoveryOnly = false, bool $takeoverOnly = false): void
     {
         QueueTransportRegistry::create(QueueConfig::defaultTransport())
-            ->publish($queueName, (new QueuedMailMessage(messageId: $messageId, recoveryOnly: $recoveryOnly))->toJson());
+            ->publish($queueName, (new QueuedMailMessage(messageId: $messageId, takeoverOnly: $takeoverOnly, recoveryOnly: $recoveryOnly))->toJson());
     }
 
     private function dispatchToQueue(

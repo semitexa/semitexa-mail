@@ -109,6 +109,29 @@ final class MailWorkerLostHandoffTest extends TestCase
         );
     }
 
+    /**
+     * A tried mail whose worker died while taking its retry: its redelivery may
+     * have thrown back to the queue until its attempts ran out, and the
+     * lost-handoff list skips a mail with an attempt. It gets a takeover copy.
+     */
+    #[Test]
+    public function a_tried_mail_left_sending_gets_a_takeover_copy(): void
+    {
+        $recovery = new MailWorkerAbandonedRecovery([$this->mail('m-9', tenantId: 'acme', mailerKey: 'billing')]);
+        $before = time();
+
+        $this->worker($recovery)->processPayload(self::ANY_PAYLOAD);
+
+        self::assertCount(1, $this->queue->published);
+        [$queue, $payload] = $this->queue->published[0];
+        self::assertSame('outbox-acme-billing', $queue);
+        $message = json_decode($payload, true, 512, JSON_THROW_ON_ERROR);
+        self::assertIsArray($message);
+        self::assertSame(['m-9', true, false], [$message['messageId'] ?? null, $message['takeoverOnly'] ?? null, $message['recoveryOnly'] ?? null]);
+        self::assertEqualsWithDelta($before - 900, $recovery->abandonedCutoffs[0]->getTimestamp(), 5, 'past the takeover window');
+        self::assertStringContainsString('Published a takeover copy of 1 abandoned mail(s)', $this->output->fetch());
+    }
+
     #[Test]
     public function a_mail_another_worker_claimed_first_is_not_published(): void
     {
@@ -341,6 +364,35 @@ final class MailWorkerHandoffRecovery implements MailHandoffRecoveryInterface
         $this->taken[$message->getId()] = true;
 
         return true;
+    }
+}
+
+/** The recovery above, plus the list of tried mails left `sending`. */
+final class MailWorkerAbandonedRecovery implements MailHandoffRecoveryInterface, \Semitexa\Mail\Domain\Contract\MailAbandonedSendingInterface
+{
+    /** @var list<\DateTimeImmutable> */
+    public array $abandonedCutoffs = [];
+
+    /** @param list<MailMessage> $abandoned */
+    public function __construct(public array $abandoned)
+    {
+    }
+
+    public function lostHandoffs(\DateTimeImmutable $untouchedSince, int $limit): array
+    {
+        return [];
+    }
+
+    public function claimLostHandoff(MailMessage $message, \DateTimeImmutable $untouchedSince): bool
+    {
+        return false;
+    }
+
+    public function abandonedTriedSending(\DateTimeImmutable $abandonedBefore, int $limit): array
+    {
+        $this->abandonedCutoffs[] = $abandonedBefore;
+
+        return $this->abandoned;
     }
 }
 
