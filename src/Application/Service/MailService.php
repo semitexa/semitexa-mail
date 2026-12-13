@@ -29,6 +29,7 @@ use Semitexa\Mail\Domain\Model\AttachmentReference;
 use Semitexa\Mail\Domain\Model\MailDispatchResult;
 use Semitexa\Mail\Domain\Enum\MailDispatchStatus;
 use Semitexa\Mail\Domain\Enum\MailErrorCode;
+use Semitexa\Mail\Domain\Model\MailAddress;
 use Semitexa\Mail\Domain\Model\MailEnvelope;
 use Semitexa\Mail\Domain\Enum\MailMessageStatus;
 use Semitexa\Mail\Domain\Model\MailRecipient;
@@ -91,8 +92,7 @@ final class MailService implements MailServiceInterface
         // A mail to nobody reached the SMTP server, was refused there, and was
         // retried as a server error.
         // After the key lookup: a resend sends the stored recipients.
-        $recipients = array_filter([...$envelope->to, ...$envelope->cc, ...$envelope->bcc], static fn (MailRecipient $r): bool => trim($r->email) !== '');
-        if ($recipients === []) {
+        if ([...$envelope->to, ...$envelope->cc, ...$envelope->bcc] === []) {
             return new MailDispatchResult(
                 status:       MailDispatchStatus::Failed,
                 errorCode:    MailErrorCode::InvalidRecipient->value,
@@ -155,6 +155,17 @@ final class MailService implements MailServiceInterface
         $fromEmail = $envelope->from?->email ?? $config->fromEmail;
         $fromName  = $envelope->from?->name  ?? $config->fromName;
         $replyTo   = $envelope->replyTo?->email ?? $config->replyTo;
+
+        // 'not-an-address' or 'john@' was stored, queued and refused by the
+        // SMTP server later; an empty one among valid ones was dropped silently.
+        $badAddress = MailAddress::firstProblem($envelope, $fromEmail, $replyTo);
+        if ($badAddress !== null) {
+            return new MailDispatchResult(
+                status:       MailDispatchStatus::Failed,
+                errorCode:    MailErrorCode::InvalidRecipient->value,
+                errorMessage: $badAddress,
+            );
+        }
 
         // Past a column's length, or not UTF-8, a strict MySQL refused the
         // insert and send() threw, where every other bad mail answers Failed.
