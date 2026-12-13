@@ -329,15 +329,21 @@ final class MailWorker
             }
             // No takeover copy could be scheduled. This used to deliver anyway,
             // beside the live worker holding the row: the mail went out twice.
-            // A transport that redelivers (NATS, the database queue: they nak
-            // with a backoff) gets a throw and brings it back later. One that
-            // cannot hold a message back (the in-memory queue) drops this copy:
-            // the holder sends it, and if the holder died, the sweep of lost
-            // handoffs finds the `sending` row and publishes a recovery copy.
+            // A transport that holds messages back (NATS, the database queue)
+            // gets a throw: both catch it in consume() and nak or release it
+            // with a backoff. A third-party delayed transport must do the same.
+            // One that cannot hold a message back drops this copy; the holder
+            // sends the mail.
+            //
+            // Known gap: if the holder died, the redelivery's attempts run out
+            // in well under ABANDONED_AFTER_SECONDS. The lost-handoff sweep then
+            // recovers only a mail with no attempt; one that was tried before
+            // (deferred, then claimed for its retry) stays `sending`
+            // (idea-mail-sweep-takes-over-attempted-sending-rows).
             if ($this->transportRedelivers()) {
                 throw new \RuntimeException("Mail message '{$message->messageId}' is being sent by another worker and could not be looked at again later; back to the queue.");
             }
-            $this->log("Mail message '{$message->messageId}' is being sent by another worker and this queue cannot hold it back — dropping this copy; the lost-handoff sweep recovers it if that worker died.", 'warning');
+            $this->log("Mail message '{$message->messageId}' is being sent by another worker and this queue cannot hold it back — dropping this copy; that worker sends it.", 'warning');
 
             return;
         }
