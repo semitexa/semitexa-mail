@@ -11,6 +11,7 @@ use Semitexa\Mail\Application\Service\MailService;
 use Semitexa\Mail\Domain\Model\MailMessage;
 use Semitexa\Mail\Domain\Contract\MailRepositoryInterface;
 use Semitexa\Mail\Domain\Contract\MailAbandonedSendingInterface;
+use Semitexa\Mail\Domain\Contract\MailClaimOwnershipInterface;
 use Semitexa\Mail\Domain\Contract\MailHandoffRecoveryInterface;
 use Semitexa\Mail\Domain\Contract\MailRecoveryClaimInterface;
 use Semitexa\Mail\Domain\Contract\MailRecoveryInterface;
@@ -26,7 +27,7 @@ use Semitexa\Orm\Query\SystemScopeToken;
 use Semitexa\Orm\Repository\DomainRepository;
 
 #[SatisfiesRepositoryContract(of: MailRepositoryInterface::class)]
-class MailMessageRepository implements MailRepositoryInterface, MailRetentionInterface, MailRecoveryInterface, MailSendingClaimInterface, MailOutcomeGuardInterface, MailResendClaimInterface, MailHandoffRecoveryInterface, MailRecoveryClaimInterface, MailAbandonedSendingInterface
+class MailMessageRepository implements MailRepositoryInterface, MailRetentionInterface, MailRecoveryInterface, MailSendingClaimInterface, MailOutcomeGuardInterface, MailResendClaimInterface, MailHandoffRecoveryInterface, MailRecoveryClaimInterface, MailAbandonedSendingInterface, MailClaimOwnershipInterface
 {
     #[InjectAsReadonly]
     protected OrmManager $orm;
@@ -130,6 +131,53 @@ class MailMessageRepository implements MailRepositoryInterface, MailRetentionInt
         $row = $this->orm()->getQueryAdapter()->execute('SELECT status FROM mail_messages WHERE id = :id', ['id' => $id])->rows[0] ?? null;
 
         return $row !== null && $row['status'] !== 'sent';
+    }
+
+    public function renewClaim(MailMessage $message): bool
+    {
+        $utc = new \DateTimeZone('UTC');
+        $claimedAt = $message->getLastAttemptAt()?->setTimezone($utc)->format('Y-m-d H:i:s');
+        if ($claimedAt === null) {
+            return false;
+        }
+        $mine = ['id' => Uuid7::toBytes($message->getId()), 'claimed_at' => $claimedAt];
+        $held = "id = :id AND status = 'sending' AND last_attempt_at = :claimed_at";
+        if ($this->orm()->getQueryAdapter()->execute(
+            "UPDATE mail_messages SET updated_at = :now WHERE {$held}",
+            $mine + ['now' => (new \DateTimeImmutable('now', $utc))->format('Y-m-d H:i:s')],
+        )->rowCount > 0) {
+            return true;
+        }
+
+        // MySQL counts changed rows: 0 is also a renewal within the second of the last write.
+        return $this->orm()->getQueryAdapter()->execute("SELECT 1 FROM mail_messages WHERE {$held}", $mine)->rows !== [];
+    }
+
+    public function saveOutcomeWhileHeld(MailMessage $entity, string $heldAs = 'sending'): bool
+    {
+        $utc = new \DateTimeZone('UTC');
+        $claimedAt = $entity->getLastAttemptAt()?->setTimezone($utc)->format('Y-m-d H:i:s');
+        // An outcome is never the status it replaces, so a row that matched was changed.
+        if ($claimedAt === null || $entity->getStatus() === $heldAs) {
+            return false;
+        }
+
+        return $this->orm()->getQueryAdapter()->execute(
+            'UPDATE mail_messages
+             SET status = :status, error_code = :error_code, error_message = :error_message,
+                 provider_message_id = :provider_message_id, updated_at = :updated_at
+             WHERE id = :id AND status = :held_as AND last_attempt_at = :claimed_at',
+            [
+                'status' => $entity->getStatus(),
+                'error_code' => $entity->getErrorCode(),
+                'error_message' => $entity->getErrorMessage(),
+                'provider_message_id' => $entity->getProviderMessageId(),
+                'updated_at' => (new \DateTimeImmutable('now', $utc))->format('Y-m-d H:i:s'),
+                'id' => Uuid7::toBytes($entity->getId()),
+                'held_as' => $heldAs,
+                'claimed_at' => $claimedAt,
+            ],
+        )->rowCount === 1;
     }
 
     public function claimForResend(MailMessage $message): bool

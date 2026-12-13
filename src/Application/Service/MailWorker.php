@@ -17,7 +17,7 @@ use Semitexa\Mail\Domain\Contract\MailAttemptRepositoryInterface;
 use Semitexa\Mail\Domain\Contract\MailAbandonedSendingInterface;
 use Semitexa\Mail\Domain\Contract\MailHandoffRecoveryInterface;
 use Semitexa\Mail\Domain\Contract\MailRetentionInterface;
-use Semitexa\Mail\Domain\Contract\MailOutcomeGuardInterface;
+use Semitexa\Mail\Domain\Contract\MailClaimedDeliveryInterface;
 use Semitexa\Mail\Domain\Contract\MailRecoveryClaimInterface;
 use Semitexa\Mail\Domain\Contract\MailRepositoryInterface;
 use Semitexa\Mail\Domain\Contract\MailSendingClaimInterface;
@@ -292,7 +292,6 @@ final class MailWorker
                 if (microtime(true) >= $until) {
                     break;
                 }
-                // A fresh retry budget (the count went with the payload; mail_attempts spans resends): extra tries, never a second send.
                 $this->processPayloadNow((new QueuedMailMessage(messageId: $abandoned->getId(), takeoverOnly: true))->toJson());
             }
         } catch (\Throwable $e) {
@@ -387,9 +386,15 @@ final class MailWorker
             // A project's own repository lists no abandoned mail, and a dropped
             // one were lost: delivered as before, a second delivery risked.
         }
-        if (!$this->saveOutcomeUnlessSent($mailMessage)) {
+        // The row is this worker's only while it still says so: the hold is renewed
+        // while the mail is sent, and an outcome is written only over this claim.
+        $claim = MailClaim::take($this->mailRepository, $mailMessage);
+        if ($claim === null) {
             $this->log("Mail message '{$message->messageId}' already sent — skipping.", 'info');
             return;
+        }
+        if ($message->takeoverOnly && $abandoned !== null) {
+            MailTakeover::account($message, $mailMessage, $this->attemptRepository);
         }
 
         try {
@@ -397,7 +402,7 @@ final class MailWorker
             // tenant's default mailer, whichever one send() had chosen.
             $config = $this->configResolver->resolve($mailMessage->getTenantId(), $mailMessage->getMailerKey());
         } catch (\Throwable $e) {
-            $this->failMessage($mailMessage, MailErrorCode::ConfigError->value, $e->getMessage());
+            $this->failMessage($claim, $mailMessage, MailErrorCode::ConfigError->value, $e->getMessage());
             $this->log("Config error for '{$message->messageId}': {$e->getMessage()}", 'error');
             return;
         }
@@ -412,7 +417,7 @@ final class MailWorker
         try {
             $resolvedAttachments = $this->attachmentResolver->resolve($attachmentRefs);
         } catch (\Throwable $e) {
-            $this->failMessage($mailMessage, MailErrorCode::AttachmentMissing->value, $e->getMessage());
+            $this->failMessage($claim, $mailMessage, MailErrorCode::AttachmentMissing->value, $e->getMessage());
             $this->log("Attachment error for '{$message->messageId}': {$e->getMessage()}", 'error');
             return;
         }
@@ -421,7 +426,7 @@ final class MailWorker
         // rather than throwing from the MIME builder on every redelivery.
         $reserved = MimeBuilder::reservedHeaderProblem($mailMessage->getHeaders());
         if ($reserved !== null) {
-            $this->failMessage($mailMessage, MailErrorCode::InvalidMessage->value, $reserved);
+            $this->failMessage($claim, $mailMessage, MailErrorCode::InvalidMessage->value, $reserved);
             $this->log("Refused '{$message->messageId}': {$reserved}", 'error');
             return;
         }
@@ -444,12 +449,18 @@ final class MailWorker
         try {
             $transport = MailTransportRegistry::get($config->driver);
         } catch (\InvalidArgumentException $e) {
-            $this->failMessage($mailMessage, MailErrorCode::ConfigError->value, $e->getMessage());
+            $this->failMessage($claim, $mailMessage, MailErrorCode::ConfigError->value, $e->getMessage());
             $this->log("Config error for '{$message->messageId}': {$e->getMessage()}", 'error');
             return;
         }
+        // Reading the attachments has no time limit: past the takeover window
+        // the mail is another worker's, and sent here it went out twice.
+        if (!$claim->renew(true)) {
+            $this->log("Mail message '{$message->messageId}' is no longer held by this worker (taken over, or the hold could not be confirmed) — not sending it.", 'warning');
+            return;
+        }
         $startedAt  = new \DateTimeImmutable();
-        $result     = $transport->deliver($prepared, $config);
+        $result     = $transport instanceof MailClaimedDeliveryInterface ? $transport->deliverWhileHeld($prepared, $config, $claim) : $transport->deliver($prepared, $config);
         $finishedAt = new \DateTimeImmutable();
         $this->attemptEndedAt = microtime(true);
 
@@ -485,6 +496,7 @@ final class MailWorker
         };
 
         if ($result->status === MailTransportStatus::Accepted) {
+            // Written whoever holds the row by now: the provider has the mail.
             $this->mailRepository->save(SensitiveMailBodies::erasedIfSensitive($mailMessage)->with([
                 'status' => MailMessageStatus::Sent->value,
                 'providerMessageId' => $result->providerMessageId,
@@ -512,26 +524,26 @@ final class MailWorker
         $isRetryable = $errorCode?->isRetryable() ?? ($result->status === MailTransportStatus::Deferred);
 
         if ($isRetryable && $message->attempts < $message->maxRetries) {
-            // Deferred before the retry is published, and never over a `sent`
-            // another worker wrote meanwhile (a redelivered message processed
-            // twice at once); if it cannot be published the row says so
-            // instead of waiting for a retry that does not exist.
+            // Deferred before the retry is published, and only over this
+            // worker's own claim: never over a `sent`, or the row of a worker
+            // that took the mail over, whose retry is its own. If the retry
+            // cannot be published the row says so.
             $mailMessage = $mailMessage->with([
                 'status' => MailMessageStatus::Deferred->value,
                 'errorCode' => $result->errorCode,
                 'errorMessage' => $result->errorMessage,
             ]);
-            if (!$this->saveOutcomeUnlessSent($mailMessage)) {
-                $this->log("Mail '{$message->messageId}' was sent by another worker meanwhile.", 'info');
+            if (!$claim->saveOutcome($mailMessage)) {
+                $this->log("Mail '{$message->messageId}' was sent or taken over by another worker meanwhile.", 'info');
                 return;
             }
             $requeueError = $this->requeueMessage($message, $config->queue);
             if ($requeueError !== null) {
-                if ($this->saveOutcomeUnlessSent($mailMessage->with([
+                if ($claim->saveOutcome($mailMessage->with([
                     'status' => MailMessageStatus::EnqueueFailed->value,
                     'errorCode' => MailErrorCode::QueueUnavailable->value,
                     'errorMessage' => "The retry could not be queued: {$requeueError}",
-                ]))) {
+                ]), MailMessageStatus::Deferred->value)) {
                     $this->outcome = 'dead_lettered';
                 }
                 return;
@@ -544,35 +556,20 @@ final class MailWorker
 
         // Terminal failure
         $mailMessage = $mailMessage->with(['providerMessageId' => $result->providerMessageId]);
-        $this->failMessage($mailMessage, $result->errorCode, $result->errorMessage);
-        $this->log("Mail '{$message->messageId}' failed permanently after {$attemptNo} attempt(s): {$result->errorMessage}", 'error');
+        $this->log($this->failMessage($claim, $mailMessage, $result->errorCode, $result->errorMessage)
+            ? "Mail '{$message->messageId}' failed permanently after {$attemptNo} attempt(s): {$result->errorMessage}"
+            : "Mail '{$message->messageId}' was sent or taken over by another worker meanwhile: its failure here ({$result->errorMessage}) is not written.", 'error');
     }
 
-    /** Without the guard (a project's own repository) the row is saved as it is. */
-    private function saveOutcomeUnlessSent(MailMessage $mailMessage): bool
+    /** False when the mail is `sent` or another worker's by now: this worker failed nothing, and counts nothing. */
+    private function failMessage(MailClaim $claim, MailMessage $mailMessage, ?string $errorCode, ?string $errorMessage): bool
     {
-        if ($this->mailRepository instanceof MailOutcomeGuardInterface) {
-            return $this->mailRepository->saveOutcomeUnlessSent($mailMessage);
-        }
-        $this->mailRepository->save($mailMessage);
-
-        return true;
-    }
-
-    private function failMessage(
-        MailMessage $mailMessage,
-        ?string $errorCode,
-        ?string $errorMessage,
-    ): void {
-        // Never over a `sent` another worker wrote meanwhile; and then this
-        // worker failed nothing, so it counts nothing.
-        if ($this->saveOutcomeUnlessSent($mailMessage->with([
-            'status' => MailMessageStatus::Failed->value,
-            'errorCode' => $errorCode,
-            'errorMessage' => $errorMessage,
-        ]))) {
+        $written = $claim->saveOutcome($mailMessage->with(['status' => MailMessageStatus::Failed->value, 'errorCode' => $errorCode, 'errorMessage' => $errorMessage]));
+        if ($written) {
             $this->outcome = 'dead_lettered';
         }
+
+        return $written;
     }
 
     /**
