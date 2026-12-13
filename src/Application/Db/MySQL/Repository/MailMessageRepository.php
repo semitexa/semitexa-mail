@@ -133,18 +133,13 @@ class MailMessageRepository implements MailRepositoryInterface, MailRetentionInt
         return $row !== null && $row['status'] !== 'sent';
     }
 
-    public function renewClaim(MailMessage $message): bool
+    public function renewClaim(MailMessage $message, string $token): bool
     {
-        $utc = new \DateTimeZone('UTC');
-        $claimedAt = $message->getLastAttemptAt()?->setTimezone($utc)->format('Y-m-d H:i:s');
-        if ($claimedAt === null) {
-            return false;
-        }
-        $mine = ['id' => Uuid7::toBytes($message->getId()), 'claimed_at' => $claimedAt];
-        $held = "id = :id AND status = 'sending' AND last_attempt_at = :claimed_at";
+        $mine = ['id' => Uuid7::toBytes($message->getId()), 'token' => $token];
+        $held = "id = :id AND status = 'sending' AND claim_token = :token";
         if ($this->orm()->getQueryAdapter()->execute(
             "UPDATE mail_messages SET updated_at = :now WHERE {$held}",
-            $mine + ['now' => (new \DateTimeImmutable('now', $utc))->format('Y-m-d H:i:s')],
+            $mine + ['now' => (new \DateTimeImmutable('now', new \DateTimeZone('UTC')))->format('Y-m-d H:i:s')],
         )->rowCount > 0) {
             return true;
         }
@@ -153,12 +148,10 @@ class MailMessageRepository implements MailRepositoryInterface, MailRetentionInt
         return $this->orm()->getQueryAdapter()->execute("SELECT 1 FROM mail_messages WHERE {$held}", $mine)->rows !== [];
     }
 
-    public function saveOutcomeWhileHeld(MailMessage $entity, string $heldAs = 'sending'): bool
+    public function saveOutcomeWhileHeld(MailMessage $entity, string $token, string $heldAs = 'sending'): bool
     {
-        $utc = new \DateTimeZone('UTC');
-        $claimedAt = $entity->getLastAttemptAt()?->setTimezone($utc)->format('Y-m-d H:i:s');
         // An outcome is never the status it replaces, so a row that matched was changed.
-        if ($claimedAt === null || $entity->getStatus() === $heldAs) {
+        if ($entity->getStatus() === $heldAs) {
             return false;
         }
 
@@ -166,16 +159,49 @@ class MailMessageRepository implements MailRepositoryInterface, MailRetentionInt
             'UPDATE mail_messages
              SET status = :status, error_code = :error_code, error_message = :error_message,
                  provider_message_id = :provider_message_id, updated_at = :updated_at
-             WHERE id = :id AND status = :held_as AND last_attempt_at = :claimed_at',
+             WHERE id = :id AND status = :held_as AND claim_token = :token',
             [
                 'status' => $entity->getStatus(),
                 'error_code' => $entity->getErrorCode(),
                 'error_message' => $entity->getErrorMessage(),
                 'provider_message_id' => $entity->getProviderMessageId(),
-                'updated_at' => (new \DateTimeImmutable('now', $utc))->format('Y-m-d H:i:s'),
+                'updated_at' => (new \DateTimeImmutable('now', new \DateTimeZone('UTC')))->format('Y-m-d H:i:s'),
                 'id' => Uuid7::toBytes($entity->getId()),
                 'held_as' => $heldAs,
-                'claimed_at' => $claimedAt,
+                'token' => $token,
+            ],
+        )->rowCount === 1;
+    }
+
+    /** A token nobody holds: a claim made without one still ends the hold of whoever had the row. */
+    private static function nobodys(): string
+    {
+        return bin2hex(random_bytes(16));
+    }
+
+    public function claimHeld(MailMessage $message, \DateTimeImmutable $abandonedBefore, string $token, string $as = self::AS_SENDING): bool
+    {
+        $utc = new \DateTimeZone('UTC');
+        $now = (new \DateTimeImmutable('now', $utc))->format('Y-m-d H:i:s');
+        // One write each, the token with it. Read first, a mail its worker had
+        // ended in between (deferred, its retry on the way; failed, perhaps
+        // after the server took it) was claimed and sent again.
+        $when = match ($as) {
+            self::AS_TAKEOVER => "status = 'sending' AND updated_at < :abandoned",
+            self::AS_RECOVERY => "(status IN ('queued', 'pending') OR (status = 'sending' AND updated_at < :abandoned))
+               AND NOT EXISTS (SELECT 1 FROM mail_attempts a WHERE a.mail_message_id = mail_messages.id)",
+            default => "status <> 'sent' AND (status <> 'sending' OR updated_at < :abandoned)",
+        };
+
+        return $this->orm()->getQueryAdapter()->execute(
+            "UPDATE mail_messages SET status = 'sending', claim_token = :token, last_attempt_at = :now_attempt, updated_at = :now
+             WHERE id = :id AND {$when}",
+            [
+                'token' => $token,
+                'now_attempt' => $now,
+                'now' => $now,
+                'abandoned' => $abandonedBefore->setTimezone($utc)->format('Y-m-d H:i:s'),
+                'id' => Uuid7::toBytes($message->getId()),
             ],
         )->rowCount === 1;
     }
@@ -188,7 +214,7 @@ class MailMessageRepository implements MailRepositoryInterface, MailRetentionInt
         // an outcome it may not repeat (no reply after the message went out),
         // and sent the mail a second time.
         return $this->orm()->getQueryAdapter()->execute(
-            "UPDATE mail_messages SET status = :pending, error_code = NULL, error_message = NULL, updated_at = :now
+            "UPDATE mail_messages SET status = :pending, error_code = NULL, error_message = NULL, claim_token = NULL, updated_at = :now
              WHERE id = :id AND status = :seen AND COALESCE(error_code, '') = :seen_error",
             [
                 'pending' => MailMessageStatus::Pending->value,
@@ -205,7 +231,7 @@ class MailMessageRepository implements MailRepositoryInterface, MailRetentionInt
         $utc = new \DateTimeZone('UTC');
 
         return $this->orm()->getQueryAdapter()->execute(
-            "UPDATE mail_messages SET status = 'pending', updated_at = :now
+            "UPDATE mail_messages SET status = 'pending', claim_token = NULL, updated_at = :now
              WHERE id = :id AND status IN ('pending', 'sending') AND updated_at < :stale",
             [
                 'now' => (new \DateTimeImmutable('now', $utc))->format('Y-m-d H:i:s'),
@@ -217,46 +243,20 @@ class MailMessageRepository implements MailRepositoryInterface, MailRetentionInt
 
     public function claimForSending(MailMessage $message, \DateTimeImmutable $staleBefore): bool
     {
-        $utc = new \DateTimeZone('UTC');
-        $now = (new \DateTimeImmutable('now', $utc))->format('Y-m-d H:i:s');
-
-        return $this->orm()->getQueryAdapter()->execute(
-            "UPDATE mail_messages SET status = 'sending', last_attempt_at = :now_attempt, updated_at = :now
-             WHERE id = :id AND status <> 'sent' AND (status <> 'sending' OR updated_at < :stale)",
-            [
-                'now_attempt' => $now,
-                'now' => $now,
-                'stale' => $staleBefore->setTimezone($utc)->format('Y-m-d H:i:s'),
-                'id' => Uuid7::toBytes($message->getId()),
-            ],
-        )->rowCount === 1;
+        return $this->claimHeld($message, $staleBefore, self::nobodys(), self::AS_SENDING);
     }
 
     public function claimRecoveryForSending(MailMessage $message, \DateTimeImmutable $abandonedBefore): bool
     {
-        $utc = new \DateTimeZone('UTC');
-        $now = (new \DateTimeImmutable('now', $utc))->format('Y-m-d H:i:s');
-
-        // One write: read first, a mail its first message failed in between
-        // (perhaps after the server took it) was claimed and sent again.
-        return $this->orm()->getQueryAdapter()->execute(
-            "UPDATE mail_messages SET status = 'sending', last_attempt_at = :now_attempt, updated_at = :now
-             WHERE id = :id AND (status IN ('queued', 'pending') OR (status = 'sending' AND updated_at < :abandoned))
-               AND NOT EXISTS (SELECT 1 FROM mail_attempts a WHERE a.mail_message_id = mail_messages.id)",
-            [
-                'now_attempt' => $now,
-                'now' => $now,
-                'abandoned' => $abandonedBefore->setTimezone($utc)->format('Y-m-d H:i:s'),
-                'id' => Uuid7::toBytes($message->getId()),
-            ],
-        )->rowCount === 1;
+        return $this->claimHeld($message, $abandonedBefore, self::nobodys(), self::AS_RECOVERY);
     }
 
     public function takeForDelivery(MailMessage $message): bool
     {
         return $this->orm()->getQueryAdapter()->execute(
-            "UPDATE mail_messages SET status = 'sending', updated_at = :now WHERE id = :id AND status = 'pending'",
+            "UPDATE mail_messages SET status = 'sending', claim_token = :token, updated_at = :now WHERE id = :id AND status = 'pending'",
             [
+                'token' => self::nobodys(),
                 'now' => (new \DateTimeImmutable('now', new \DateTimeZone('UTC')))->format('Y-m-d H:i:s'),
                 'id' => Uuid7::toBytes($message->getId()),
             ],
@@ -295,21 +295,7 @@ class MailMessageRepository implements MailRepositoryInterface, MailRetentionInt
 
     public function claimAbandonedSending(MailMessage $message, \DateTimeImmutable $abandonedBefore): bool
     {
-        $utc = new \DateTimeZone('UTC');
-        $now = (new \DateTimeImmutable('now', $utc))->format('Y-m-d H:i:s');
-
-        // One write, and `sending` only: read first, a row its worker had
-        // deferred in between (the retry on its way) was taken and sent.
-        return $this->orm()->getQueryAdapter()->execute(
-            "UPDATE mail_messages SET last_attempt_at = :now_attempt, updated_at = :now
-             WHERE id = :id AND status = 'sending' AND updated_at < :abandoned",
-            [
-                'now_attempt' => $now,
-                'now' => $now,
-                'abandoned' => $abandonedBefore->setTimezone($utc)->format('Y-m-d H:i:s'),
-                'id' => Uuid7::toBytes($message->getId()),
-            ],
-        )->rowCount === 1;
+        return $this->claimHeld($message, $abandonedBefore, self::nobodys(), self::AS_TAKEOVER);
     }
 
     /**
@@ -339,7 +325,7 @@ class MailMessageRepository implements MailRepositoryInterface, MailRetentionInt
 
         return $this->orm()->getQueryAdapter()->execute(
             // Left to right: the CASE reads the status the row had.
-            "UPDATE mail_messages SET status = CASE WHEN status = 'sending' THEN 'queued' ELSE status END, updated_at = :now
+            "UPDATE mail_messages SET status = CASE WHEN status = 'sending' THEN 'queued' ELSE status END, claim_token = NULL, updated_at = :now
              WHERE id = :id AND " . self::LOST_HANDOFF,
             [
                 'now' => (new \DateTimeImmutable('now', new \DateTimeZone('UTC')))->format('Y-m-d H:i:s'),

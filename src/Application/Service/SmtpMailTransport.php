@@ -430,12 +430,13 @@ final class SmtpMailTransport implements MailClaimedDeliveryInterface
     private function stillMine($socket, bool $now = false): void
     {
         [$endsAt, $readSeconds, $claim] = $this->sockets[(int) $socket];
+        if ($claim !== null && !$claim->renew($now)) {
+            throw new SmtpException('Stopped before the message was complete: this worker no longer holds the mail (another took it over), or could not confirm that it does.', 0, '');
+        }
+        // After the renewal, which takes its own time at the database.
         $left = $endsAt - microtime(true);
         if ($left <= 0) {
             throw new SmtpException("Not done within the {$this->conversationSeconds} s a whole SMTP conversation may take", 0, '');
-        }
-        if ($claim !== null && !$claim->renew($now)) {
-            throw new SmtpException('Stopped before the message was complete: this worker no longer holds the mail (another took it over), or could not confirm that it does.', 0, '');
         }
         stream_set_timeout($socket, max(1, (int) ceil(min($left, $readSeconds))));
     }
@@ -463,17 +464,17 @@ final class SmtpMailTransport implements MailClaimedDeliveryInterface
                 }
             }
             [$endsAt, $readSeconds, $claim, , $dotOut] = $this->sockets[$id];
+            // After the final dot the reply is waited for whatever the hold says: the server has the mail.
+            if ($claim !== null && !$claim->renew() && !$dotOut) {
+                throw new SmtpException('Stopped before the message was sent: this worker no longer holds the mail (another took it over), or could not confirm that it does.', 0, $response);
+            }
+            // After the renewal, which takes its own time at the database. No read may wait past the conversation's end.
             $now = microtime(true);
-            // No read may wait past the conversation's end.
             if ($endsAt <= $now) {
                 throw new SmtpException("Not done within the {$this->conversationSeconds} s a whole SMTP conversation may take", 0, $response);
             }
             if ($idleUntil <= $now) {
                 throw new SmtpException('Connection lost reading response', 0, $response);
-            }
-            // After the final dot the reply is waited for whatever the hold says: the server has the mail.
-            if ($claim !== null && !$claim->renew() && !$dotOut) {
-                throw new SmtpException('Stopped before the message was sent: this worker no longer holds the mail (another took it over), or could not confirm that it does.', 0, $response);
             }
             $wait = min($endsAt - $now, $idleUntil - $now, $this->checkSeconds);
             stream_set_timeout($socket, (int) $wait, max(1000, (int) (($wait - (int) $wait) * 1_000_000)));

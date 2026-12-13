@@ -19,8 +19,10 @@ use Semitexa\Mail\Domain\Model\MailMessage;
  * before the step that completes a delivery, and writes its outcome only
  * while the row is still its own.
  *
- * With a project's own repository (no MailClaimOwnershipInterface) nothing is
- * renewed, the hold always reads as kept, and the outcome is saved as before.
+ * The row is this worker's while it carries the token of this worker's claim
+ * (MailClaimOwnershipInterface). With a project's own repository, which
+ * writes no token, nothing is renewed, the hold always reads as kept, and the
+ * outcome is saved as before.
  */
 final class MailClaim implements MailDeliveryClaimInterface
 {
@@ -35,22 +37,41 @@ final class MailClaim implements MailDeliveryClaimInterface
         private readonly MailRepositoryInterface $repository,
         private readonly MailMessage $message,
         private readonly int $renewEvery,
+        /** The token this worker's claim wrote on the row: its renewals and outcomes match it. Null: no hold that can be lost. */
+        private readonly ?string $token,
     ) {
         $this->renewedAt = microtime(true);
     }
 
-    /**
-     * After the claim: $message, already `sending` with its `last_attempt_at`,
-     * is written so, unless the row is `sent` by now. Null when it is.
-     */
-    public static function take(MailRepositoryInterface $repository, MailMessage $message, int $renewEvery = self::RENEW_EVERY_SECONDS): ?self
+    /** A token for one claim: MailClaimOwnershipInterface::claimHeld() writes it on the row. */
+    public static function token(): string
     {
+        return bin2hex(random_bytes(16));
+    }
+
+    /**
+     * After the claim. With $token, the one claimHeld() wrote on the row,
+     * nothing is written here: the token is only looked for. A write here,
+     * after the claim, gave the row back to a worker that had stalled between
+     * the two while another took the mail over. Null when the token is not on
+     * the row: the mail is sent, or another worker's.
+     *
+     * Without a token (a project's own repository, which writes none; or no
+     * claim was made, the worker delivering beside a holder it cannot wait
+     * for) the row is written `sending` as before, unless it is `sent`, and
+     * the hold is not one that can be lost.
+     */
+    public static function take(MailRepositoryInterface $repository, MailMessage $message, ?string $token = null, int $renewEvery = self::RENEW_EVERY_SECONDS): ?self
+    {
+        if ($token !== null && $repository instanceof MailClaimOwnershipInterface) {
+            return $repository->renewClaim($message, $token) ? new self($repository, $message, $renewEvery, $token) : null;
+        }
         if ($repository instanceof MailOutcomeGuardInterface) {
-            return $repository->saveOutcomeUnlessSent($message) ? new self($repository, $message, $renewEvery) : null;
+            return $repository->saveOutcomeUnlessSent($message) ? new self($repository, $message, $renewEvery, null) : null;
         }
         $repository->save($message);
 
-        return new self($repository, $message, $renewEvery);
+        return new self($repository, $message, $renewEvery, null);
     }
 
     public function renew(bool $now = false): bool
@@ -58,7 +79,7 @@ final class MailClaim implements MailDeliveryClaimInterface
         if ($this->lost) {
             return false;
         }
-        if (!$this->repository instanceof MailClaimOwnershipInterface) {
+        if ($this->token === null || !$this->repository instanceof MailClaimOwnershipInterface) {
             return true;
         }
         $startedAt = microtime(true);
@@ -66,7 +87,7 @@ final class MailClaim implements MailDeliveryClaimInterface
             return true;
         }
         try {
-            $held = $this->repository->renewClaim($this->message);
+            $held = $this->repository->renewClaim($this->message, $this->token);
         } catch (\Throwable) {
             // Not confirmed is not kept: the caller stops, and the mail is retried.
             return false;
@@ -94,8 +115,8 @@ final class MailClaim implements MailDeliveryClaimInterface
      */
     public function saveOutcome(MailMessage $outcome, string $heldAs = 'sending'): bool
     {
-        if ($this->repository instanceof MailClaimOwnershipInterface) {
-            return $this->repository->saveOutcomeWhileHeld($outcome, $heldAs);
+        if ($this->token !== null && $this->repository instanceof MailClaimOwnershipInterface) {
+            return $this->repository->saveOutcomeWhileHeld($outcome, $this->token, $heldAs);
         }
         if ($this->repository instanceof MailOutcomeGuardInterface) {
             return $this->repository->saveOutcomeUnlessSent($outcome);

@@ -18,6 +18,7 @@ use Semitexa\Mail\Domain\Contract\MailAbandonedSendingInterface;
 use Semitexa\Mail\Domain\Contract\MailHandoffRecoveryInterface;
 use Semitexa\Mail\Domain\Contract\MailRetentionInterface;
 use Semitexa\Mail\Domain\Contract\MailClaimedDeliveryInterface;
+use Semitexa\Mail\Domain\Contract\MailClaimOwnershipInterface;
 use Semitexa\Mail\Domain\Contract\MailRecoveryClaimInterface;
 use Semitexa\Mail\Domain\Contract\MailRepositoryInterface;
 use Semitexa\Mail\Domain\Contract\MailSendingClaimInterface;
@@ -292,6 +293,7 @@ final class MailWorker
                 if (microtime(true) >= $until) {
                     break;
                 }
+                // A fresh retry budget (the count went with the payload; mail_attempts spans resends): extra tries, never a second send.
                 $this->processPayloadNow((new QueuedMailMessage(messageId: $abandoned->getId(), takeoverOnly: true))->toJson());
             }
         } catch (\Throwable $e) {
@@ -331,7 +333,8 @@ final class MailWorker
             return;
         }
 
-        if ($message->recoveryOnly && !$this->claimForRecovery($message, $mailMessage)) {
+        $token = MailClaim::token();
+        if ($message->recoveryOnly && !$this->claimForRecovery($message, $mailMessage, $token)) {
             return;
         }
 
@@ -351,6 +354,7 @@ final class MailWorker
         // too, a mail whose retry was scheduled since the read above.
         $claimed = match (true) {
             $message->recoveryOnly => true,
+            $this->mailRepository instanceof MailClaimOwnershipInterface => $this->mailRepository->claimHeld($mailMessage, $abandonedBefore, $token, $message->takeoverOnly ? MailClaimOwnershipInterface::AS_TAKEOVER : MailClaimOwnershipInterface::AS_SENDING),
             $message->takeoverOnly && $abandoned !== null => $abandoned->claimAbandonedSending($mailMessage, $abandonedBefore),
             $this->mailRepository instanceof MailSendingClaimInterface => $this->mailRepository->claimForSending($mailMessage, $abandonedBefore),
             default => true,
@@ -386,15 +390,14 @@ final class MailWorker
             // A project's own repository lists no abandoned mail, and a dropped
             // one were lost: delivered as before, a second delivery risked.
         }
-        // The row is this worker's only while it still says so: the hold is renewed
-        // while the mail is sent, and an outcome is written only over this claim.
-        $claim = MailClaim::take($this->mailRepository, $mailMessage);
+        // The row is this worker's only while it carries the token: renewed while the mail is sent, the outcome written over it alone.
+        $claim = MailClaim::take($this->mailRepository, $mailMessage, $claimed ? $token : null);
         if ($claim === null) {
-            $this->log("Mail message '{$message->messageId}' already sent — skipping.", 'info');
+            $this->log("Mail message '{$message->messageId}' is sent, or another worker's, by now — skipping.", 'info');
             return;
         }
         if ($message->takeoverOnly && $abandoned !== null) {
-            MailTakeover::account($message, $mailMessage, $this->attemptRepository);
+            MailTakeover::record($mailMessage, $this->attemptRepository);
         }
 
         try {
@@ -453,8 +456,7 @@ final class MailWorker
             $this->log("Config error for '{$message->messageId}': {$e->getMessage()}", 'error');
             return;
         }
-        // Reading the attachments has no time limit: past the takeover window
-        // the mail is another worker's, and sent here it went out twice.
+        // Reading the attachments has no time limit: past the takeover window the mail is another worker's.
         if (!$claim->renew(true)) {
             $this->log("Mail message '{$message->messageId}' is no longer held by this worker (taken over, or the hold could not be confirmed) — not sending it.", 'warning');
             return;
@@ -588,10 +590,12 @@ final class MailWorker
      * A project's own repository without MailRecoveryClaimInterface has no
      * such write: the sweep does not run for it, and a copy is skipped.
      */
-    private function claimForRecovery(QueuedMailMessage $message, MailMessage $mailMessage): bool
+    private function claimForRecovery(QueuedMailMessage $message, MailMessage $mailMessage, string $token): bool
     {
-        if ($this->mailRepository instanceof MailRecoveryClaimInterface
-            && $this->mailRepository->claimRecoveryForSending($mailMessage, new \DateTimeImmutable('-' . MailService::ABANDONED_AFTER_SECONDS . ' seconds'))) {
+        $before = new \DateTimeImmutable('-' . MailService::ABANDONED_AFTER_SECONDS . ' seconds');
+        if ($this->mailRepository instanceof MailClaimOwnershipInterface
+            ? $this->mailRepository->claimHeld($mailMessage, $before, $token, MailClaimOwnershipInterface::AS_RECOVERY)
+            : $this->mailRepository instanceof MailRecoveryClaimInterface && $this->mailRepository->claimRecoveryForSending($mailMessage, $before)) {
             return true;
         }
         $this->log("Mail message '{$message->messageId}' is not waiting untried ({$mailMessage->getStatus()} when read) — skipping the recovery copy.", 'info');

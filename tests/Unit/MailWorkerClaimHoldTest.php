@@ -23,7 +23,6 @@ use Semitexa\Mail\Domain\Contract\MailDeliveryClaimInterface;
 use Semitexa\Mail\Domain\Contract\MailerConfigResolverInterface;
 use Semitexa\Mail\Domain\Contract\MailOutcomeGuardInterface;
 use Semitexa\Mail\Domain\Contract\MailRepositoryInterface;
-use Semitexa\Mail\Domain\Contract\MailSendingClaimInterface;
 use Semitexa\Mail\Domain\Contract\MailTransportInterface;
 use Semitexa\Mail\Domain\Enum\MailTransportStatus;
 use Semitexa\Mail\Domain\Model\MailAttempt;
@@ -157,6 +156,25 @@ final class MailWorkerClaimHoldTest extends TestCase
         self::assertStringContainsString('taken over by another worker meanwhile', $this->output->fetch());
     }
 
+    /**
+     * The worker stalled between its claim and its first write, past the
+     * takeover window. That write put its own mark back on the row another
+     * worker had taken meanwhile, and it sent the mail beside that worker
+     * (review, mail#36).
+     */
+    #[Test]
+    public function a_worker_that_stalled_after_its_claim_does_not_take_the_mail_back(): void
+    {
+        $this->messages->store('m-1', 'queued');
+        $this->messages->afterClaim = fn () => $this->messages->takenOverByAnotherWorker('m-1');
+
+        $this->worker()->processPayload((new QueuedMailMessage(messageId: 'm-1'))->toJson());
+
+        self::assertSame(0, $this->transport->deliveries);
+        self::assertTrue($this->messages->isTheOtherWorkers('m-1'), 'nothing was written over the other worker\'s claim');
+        self::assertStringContainsString("another worker's, by now", $this->output->fetch());
+    }
+
     /** Its own mail it still ends as before. */
     #[Test]
     public function a_worker_that_kept_the_mail_writes_its_outcome_and_queues_its_retry(): void
@@ -184,20 +202,21 @@ final class MailWorkerClaimHoldTest extends TestCase
 
         $claim = $this->transport->claim;
         self::assertInstanceOf(MailClaim::class, $claim);
-        self::assertSame([1, true, 2], $during, 'asked once before the delivery; and the hold the transport has is the row\'s');
+        // verify:accept-test-change review on mail#36: the claim's own token is looked for once more, right after the claim, in place of a write
+        self::assertSame([2, true, 3], $during, 'looked for after the claim, asked once before the delivery; and the hold the transport has is the row\'s');
         self::assertSame('sent', $this->messages->findById('m-1')?->getStatus());
         self::assertFalse($claim->renew(true), 'ended: nothing is held any more');
     }
 
     /**
-     * The sweep's takeover has no queue message to read a count from, and
-     * began a fresh retry budget every time: a mail whose worker died on each
-     * try was tried without end. The try that was abandoned is recorded, and
-     * each one recorded is a retry used.
+     * The worker that held the mail wrote no outcome and no attempt: its try
+     * showed nowhere. The takeover records it. The takeover's own retries are
+     * not counted from it: a fresh budget, as before.
      */
     #[Test]
-    public function every_takeover_by_the_sweep_uses_up_a_retry(): void
+    public function a_takeover_records_the_try_it_replaces_and_keeps_a_fresh_retry_budget(): void
     {
+        // verify:accept-test-change review on mail#36: the retry accounting is cut from this change (it needs a run identifier); the record of the abandoned try stays, as history
         $this->transport->result = new MailTransportResult(status: MailTransportStatus::Deferred, errorMessage: '451 later');
         $this->messages->store('m-1', 'sending', abandoned: true);
 
@@ -205,20 +224,10 @@ final class MailWorkerClaimHoldTest extends TestCase
 
         self::assertSame(1, $this->transport->deliveries);
         self::assertSame([MailTakeover::ABANDONED, null], array_map(static fn (MailAttempt $a): ?string => $a->getProviderStatus(), $this->attempts->saved), 'the try nobody finished, then this one');
+        self::assertSame([1, 2], array_map(static fn (MailAttempt $a): int => $a->getAttemptNo(), $this->attempts->saved));
         self::assertStringContainsString('It may have been delivered', (string) $this->attempts->saved[0]->getErrorMessage());
         self::assertCount(1, $this->queue->delayed);
-        self::assertSame(2, QueuedMailMessage::fromJson($this->queue->delayed[0][1])->attempts, 'the abandoned try and this one, of three retries');
-
-        // Its worker died twice more, and the mail is left `sending` again.
-        $this->attempts->saved = [$this->attempts->saved[0], $this->attempts->saved[0], $this->attempts->saved[0]];
-        $this->queue->delayed = [];
-        $this->messages->store('m-1', 'sending', abandoned: true);
-
-        $this->worker(sweeping: true)->processPayload('{"type":"other"}');
-
-        self::assertSame(2, $this->transport->deliveries, 'tried once more');
-        self::assertSame([], $this->queue->delayed, 'with no retry left');
-        self::assertSame('failed', $this->messages->findById('m-1')?->getStatus());
+        self::assertSame(1, QueuedMailMessage::fromJson($this->queue->delayed[0][1])->attempts, 'the first of three retries');
     }
 
     /** $sweeping false: the sweep is not due, so only the message itself is processed. */
@@ -246,20 +255,23 @@ final class MailWorkerClaimHoldTest extends TestCase
 
 /**
  * The mail rows with the repository's conditional writes. A `sending` row is
- * its claimant's, told by the `last_attempt_at` the claim left on it.
+ * its claimant's, told by the token the claim left on it.
  */
-final class MailClaimHoldMessages implements MailRepositoryInterface, MailSendingClaimInterface, MailOutcomeGuardInterface, MailAbandonedSendingInterface, MailClaimOwnershipInterface
+final class MailClaimHoldMessages implements MailRepositoryInterface, MailOutcomeGuardInterface, MailAbandonedSendingInterface, MailClaimOwnershipInterface
 {
     public int $renewals = 0;
+
+    /** Called once, after the next claim was made: what happened before the claimant went on. */
+    public ?\Closure $afterClaim = null;
 
     /** @var array<string, MailMessage> */
     private array $byId = [];
 
+    /** @var array<string, string> the token on each claimed row */
+    private array $tokens = [];
+
     /** @var array<string, true> `sending` rows untouched for longer than the takeover window */
     private array $abandoned = [];
-
-    /** @var array<string, \DateTimeImmutable> the claim another worker made */
-    private array $others = [];
 
     /** @param list<array<string, mixed>> $attachments */
     public function store(string $id, string $status, bool $abandoned = false, array $attachments = []): void
@@ -267,24 +279,24 @@ final class MailClaimHoldMessages implements MailRepositoryInterface, MailSendin
         $this->byId[$id] = new MailMessage(
             id: $id, tenantId: null, status: $status, driver: 'fake', fromEmail: 'noreply@example.test', subject: 'Verify',
             to: [['email' => 'ada@example.test', 'name' => 'Ada']], textBody: 'Hello', attachments: $attachments,
-            lastAttemptAt: $abandoned ? new \DateTimeImmutable('-20 minutes') : null,
         );
-        unset($this->abandoned[$id]);
+        unset($this->abandoned[$id], $this->tokens[$id]);
         if ($abandoned) {
             $this->abandoned[$id] = true;
+            $this->tokens[$id] = 'a-worker-that-died';
         }
     }
 
-    /** Past the takeover window another worker claimed the row: `sending`, with that claim's time. */
+    /** Past the takeover window another worker claimed the row: `sending`, with that claim's token. */
     public function takenOverByAnotherWorker(string $id): void
     {
-        $this->others[$id] = new \DateTimeImmutable('+20 minutes');
-        $this->byId[$id] = $this->byId[$id]->with(['status' => 'sending', 'lastAttemptAt' => $this->others[$id]]);
+        $this->byId[$id] = $this->byId[$id]->with(['status' => 'sending']);
+        $this->tokens[$id] = 'another-worker';
     }
 
     public function isTheOtherWorkers(string $id): bool
     {
-        return $this->byId[$id]->getStatus() === 'sending' && $this->byId[$id]->getLastAttemptAt() === ($this->others[$id] ?? null)
+        return $this->byId[$id]->getStatus() === 'sending' && ($this->tokens[$id] ?? null) === 'another-worker'
             && $this->byId[$id]->getErrorMessage() === null;
     }
 
@@ -298,9 +310,10 @@ final class MailClaimHoldMessages implements MailRepositoryInterface, MailSendin
         return null;
     }
 
+    /** A whole-row save is nobody's claim: it leaves no token. */
     public function save(MailMessage $entity): MailMessage
     {
-        unset($this->abandoned[$entity->getId()]);
+        unset($this->abandoned[$entity->getId()], $this->tokens[$entity->getId()]);
 
         return $this->byId[$entity->getId()] = $entity;
     }
@@ -310,27 +323,34 @@ final class MailClaimHoldMessages implements MailRepositoryInterface, MailSendin
         if ($this->byId[$entity->getId()]->getStatus() === 'sent') {
             return false;
         }
-        $this->save($entity);
+        $this->byId[$entity->getId()] = $entity;
 
         return true;
     }
 
-    public function claimForSending(MailMessage $message, \DateTimeImmutable $staleBefore): bool
+    public function claimHeld(MailMessage $message, \DateTimeImmutable $abandonedBefore, string $token, string $as = self::AS_SENDING): bool
     {
-        $status = $this->byId[$message->getId()]->getStatus();
+        $id = $message->getId();
+        $status = $this->byId[$id]->getStatus();
+        $stale = $status === 'sending' && isset($this->abandoned[$id]);
+        if (!($as === self::AS_TAKEOVER ? $stale : $status !== 'sent' && ($status !== 'sending' || $stale))) {
+            return false;
+        }
+        // The claim's one write: `sending`, with the claimant's token.
+        unset($this->abandoned[$id]);
+        $this->byId[$id] = $this->byId[$id]->with(['status' => 'sending']);
+        $this->tokens[$id] = $token;
+        if ($this->afterClaim !== null) {
+            [$then, $this->afterClaim] = [$this->afterClaim, null];
+            $then();
+        }
 
-        return $status !== 'sent' && ($status !== 'sending' || isset($this->abandoned[$message->getId()]));
+        return true;
     }
 
     public function claimAbandonedSending(MailMessage $message, \DateTimeImmutable $abandonedBefore): bool
     {
-        $id = $message->getId();
-        if ($this->byId[$id]->getStatus() !== 'sending' || !isset($this->abandoned[$id])) {
-            return false;
-        }
-        unset($this->abandoned[$id]);
-
-        return true;
+        return $this->claimHeld($message, $abandonedBefore, 'nobody', self::AS_TAKEOVER);
     }
 
     public function abandonedSending(\DateTimeImmutable $abandonedBefore, int $limit): array
@@ -348,28 +368,26 @@ final class MailClaimHoldMessages implements MailRepositoryInterface, MailSendin
         return false;
     }
 
-    public function renewClaim(MailMessage $message): bool
+    public function renewClaim(MailMessage $message, string $token): bool
     {
         $this->renewals++;
 
-        return $this->holds($message, 'sending');
+        return $this->holds($message, $token, 'sending');
     }
 
-    public function saveOutcomeWhileHeld(MailMessage $entity, string $heldAs = 'sending'): bool
+    public function saveOutcomeWhileHeld(MailMessage $entity, string $token, string $heldAs = 'sending'): bool
     {
-        if (!$this->holds($entity, $heldAs)) {
+        if (!$this->holds($entity, $token, $heldAs)) {
             return false;
         }
-        $this->save($entity);
+        $this->byId[$entity->getId()] = $entity;
 
         return true;
     }
 
-    private function holds(MailMessage $message, string $heldAs): bool
+    private function holds(MailMessage $message, string $token, string $heldAs): bool
     {
-        $row = $this->byId[$message->getId()];
-
-        return $row->getStatus() === $heldAs && $row->getLastAttemptAt() == $message->getLastAttemptAt();
+        return $this->byId[$message->getId()]->getStatus() === $heldAs && ($this->tokens[$message->getId()] ?? null) === $token;
     }
 }
 

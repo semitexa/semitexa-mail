@@ -18,25 +18,27 @@ final class MailClaimTest extends TestCase
     public function the_row_is_written_at_most_every_few_seconds_and_at_once_when_asked_now(): void
     {
         $rows = new MailClaimRows();
-        $claim = MailClaim::take($rows, self::mail());
+        $claim = MailClaim::take($rows, self::mail(), 'mine');
         self::assertNotNull($claim);
 
+        // verify:accept-test-change review on mail#36: take() looks for the claim's token (one renewal) in place of writing the row
+        self::assertSame([1, ['mine']], [$rows->renewals, $rows->tokens], 'the claim\'s token was looked for');
         self::assertTrue($claim->renew());
         self::assertTrue($claim->renew());
-        self::assertSame(0, $rows->renewals, 'the hold was taken a moment ago');
+        self::assertSame(1, $rows->renewals, 'the hold was taken a moment ago');
         self::assertTrue($claim->renew(true));
-        self::assertSame(1, $rows->renewals, 'asked at the row');
+        self::assertSame(2, $rows->renewals, 'asked at the row');
 
-        $due = MailClaim::take($rows, self::mail(), renewEvery: 0);
+        $due = MailClaim::take($rows, self::mail(), 'mine', renewEvery: 0);
         self::assertTrue($due?->renew());
-        self::assertSame(2, $rows->renewals, 'and when a renewal is due');
+        self::assertSame(4, $rows->renewals, 'and when a renewal is due');
     }
 
     #[Test]
     public function a_hold_once_lost_stays_lost_and_one_that_cannot_be_confirmed_is_not_kept(): void
     {
         $rows = new MailClaimRows();
-        $claim = MailClaim::take($rows, self::mail());
+        $claim = MailClaim::take($rows, self::mail(), 'mine');
         self::assertNotNull($claim);
 
         $rows->answer = new \RuntimeException('MySQL server has gone away');
@@ -49,6 +51,27 @@ final class MailClaimTest extends TestCase
         $rows->answer = true;
         self::assertFalse($claim->renew(true), 'taken over: it does not come back');
         self::assertFalse($claim->renew());
+    }
+
+    /**
+     * take() wrote the row `sending` whatever it held: a worker that had
+     * stalled since its claim took the mail back from the worker that had
+     * taken it over (review, mail#36). It writes nothing now.
+     */
+    #[Test]
+    public function taking_a_mail_whose_claim_is_gone_writes_nothing_and_gives_no_hold(): void
+    {
+        $rows = new MailClaimRows();
+        $rows->answer = false;
+
+        self::assertNull(MailClaim::take($rows, self::mail(), 'mine'));
+        self::assertSame([], $rows->saved);
+
+        // No claim was made (a delivery beside a holder that cannot be waited for): written as before, and nothing to lose.
+        $beside = MailClaim::take($rows, self::mail());
+        self::assertSame(['sending'], $rows->saved);
+        self::assertTrue($beside?->renew(true));
+        self::assertSame(1, $rows->renewals, 'only the first take asked the row');
     }
 
     /** A project's own repository has no such writes: nothing is renewed, and the worker goes on as it did. */
@@ -99,6 +122,12 @@ final class MailClaimRows implements MailRepositoryInterface, MailClaimOwnership
 
     public bool|\Throwable $answer = true;
 
+    /** @var list<string> the status of every row written */
+    public array $saved = [];
+
+    /** @var list<string> the token of every renewal */
+    public array $tokens = [];
+
     public function findById(int|string $id): ?MailMessage
     {
         return null;
@@ -111,17 +140,25 @@ final class MailClaimRows implements MailRepositoryInterface, MailClaimOwnership
 
     public function save(MailMessage $entity): MailMessage
     {
+        $this->saved[] = $entity->getStatus();
+
         return $entity;
     }
 
-    public function renewClaim(MailMessage $message): bool
+    public function claimHeld(MailMessage $message, \DateTimeImmutable $abandonedBefore, string $token, string $as = self::AS_SENDING): bool
+    {
+        return true;
+    }
+
+    public function renewClaim(MailMessage $message, string $token): bool
     {
         $this->renewals++;
+        $this->tokens[] = $token;
 
         return $this->answer instanceof \Throwable ? throw $this->answer : $this->answer;
     }
 
-    public function saveOutcomeWhileHeld(MailMessage $entity, string $heldAs = 'sending'): bool
+    public function saveOutcomeWhileHeld(MailMessage $entity, string $token, string $heldAs = 'sending'): bool
     {
         return true;
     }

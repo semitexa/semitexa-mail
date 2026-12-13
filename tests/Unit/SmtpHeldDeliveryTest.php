@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace Semitexa\Mail\Tests\Unit;
 
+use PHPUnit\Framework\Attributes\RequiresPhpExtension;
 use PHPUnit\Framework\Attributes\Test;
 use PHPUnit\Framework\TestCase;
 use Semitexa\Mail\Application\Service\SmtpMailTransport;
@@ -48,8 +49,10 @@ final class SmtpHeldDeliveryTest extends TestCase
      * a real run, another worker had it.
      */
     #[Test]
+    #[RequiresPhpExtension('sockets')]
     public function a_message_the_server_reads_too_slowly_is_not_completed_past_the_limit(): void
     {
+        // verify:accept-test-change review on mail#36: the slow server sets its receive buffer through ext-sockets, and without it the test is skipped rather than failing
         [$process, $port, $pipes] = self::smtpServer(slowData: true);
         $message = self::message();
         // More than the socket buffers hold: past them the write goes at the server's pace, for five seconds or more.
@@ -90,6 +93,32 @@ final class SmtpHeldDeliveryTest extends TestCase
         self::assertSame('deferred', $result->status->value);
         self::assertStringContainsString('no longer holds the mail', (string) $result->errorMessage);
         self::assertSame([true], array_values(array_unique(array_slice($claim->asked, -1))), 'the last check asked the row itself');
+    }
+
+    /** The renewal is a write to the database and takes its own time: the time left is looked at after it, not before (review, mail#36). */
+    #[Test]
+    public function the_final_dot_is_not_sent_when_the_limit_passed_during_the_renewal(): void
+    {
+        [$process, $port, $pipes] = self::smtpServer();
+        $claim = new SmtpHeldDeliveryClaim(static function (bool $now): bool {
+            if ($now) {
+                usleep(2_500_000);
+            }
+
+            return true;
+        });
+        try {
+            $result = (new SmtpMailTransport(conversationSeconds: 2))->deliverWhileHeld(self::message(), new MailerConfig(host: '127.0.0.1', port: $port, timeoutSeconds: 5), $claim);
+            $seen = (string) stream_get_contents($pipes[1]);
+        } finally {
+            proc_terminate($process);
+            proc_close($process);
+        }
+
+        self::assertStringContainsString('DATA', $seen, 'the conversation got as far as the message');
+        self::assertStringNotContainsString('DOT', $seen, 'and stopped before the dot');
+        self::assertSame('deferred', $result->status->value);
+        self::assertStringContainsString('2 s a whole SMTP conversation may take', (string) $result->errorMessage);
     }
 
     /** Lost earlier, it stops earlier: no step follows a reply read without the hold. */
