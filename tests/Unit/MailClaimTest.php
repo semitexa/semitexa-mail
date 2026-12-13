@@ -14,6 +14,13 @@ use Semitexa\Mail\Domain\Model\MailMessage;
 /** idea-mail-claim-heartbeat-and-ownership: the hold a worker keeps on the mail it is sending. */
 final class MailClaimTest extends TestCase
 {
+    /** A worker that could not confirm its hold leaves the row `sending`: a repository that can lose a hold must also have the sweep's takeover (review, mail#36). */
+    #[Test]
+    public function a_repository_that_can_lose_a_hold_also_lists_abandoned_mail(): void
+    {
+        self::assertContains(\Semitexa\Mail\Domain\Contract\MailAbandonedSendingInterface::class, (new \ReflectionClass(\Semitexa\Mail\Domain\Contract\MailClaimOwnershipInterface::class))->getInterfaceNames());
+    }
+
     #[Test]
     public function the_row_is_written_at_most_every_few_seconds_and_at_once_when_asked_now(): void
     {
@@ -118,6 +125,26 @@ final class MailClaimTest extends TestCase
 /** A repository whose renewal answers as the test says. */
 final class MailClaimRows implements MailRepositoryInterface, MailClaimOwnershipInterface
 {
+    public function lostHandoffs(\DateTimeImmutable $untouchedSince, int $limit): array
+    {
+        return [];
+    }
+
+    public function claimLostHandoff(MailMessage $message, \DateTimeImmutable $untouchedSince): bool
+    {
+        return false;
+    }
+
+    public function abandonedSending(\DateTimeImmutable $abandonedBefore, int $limit): array
+    {
+        return [];
+    }
+
+    public function claimAbandonedSending(MailMessage $message, \DateTimeImmutable $abandonedBefore): bool
+    {
+        return false;
+    }
+
     public int $renewals = 0;
 
     public bool|\Throwable $answer = true;

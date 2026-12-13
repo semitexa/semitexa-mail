@@ -20,9 +20,11 @@ use Semitexa\Mail\Domain\Model\MailMessage;
  *
  * Kept apart from MailRepositoryInterface so a project's own repository does
  * not break; without it the worker claims as before, renews nothing, and
- * saves its outcome as before.
+ * saves its outcome as before. It extends MailAbandonedSendingInterface: a
+ * worker that stops because it could not confirm its hold leaves the row
+ * `sending`, and only the sweep's takeover picks it up again (review, mail#36).
  */
-interface MailClaimOwnershipInterface
+interface MailClaimOwnershipInterface extends MailAbandonedSendingInterface
 {
     /** As MailSendingClaimInterface::claimForSending() takes a mail. */
     public const string AS_SENDING = 'sending';
