@@ -32,11 +32,17 @@ final class MailAddressDomainShapeTest extends TestCase
     }
 
     #[Test]
-    public function an_empty_label_a_space_or_an_over_long_label_is_refused(): void
+    public function an_empty_label_or_a_space_is_refused(): void
     {
-        foreach (['é..example', '.é.example', 'é.example.', 'é xample.de', str_repeat('é', 32) . '.de', ''] as $domain) {
+        foreach (['é..example', '.é.example', 'é.example.', 'é xample.de', ''] as $domain) {
             self::assertFalse(MailAddress::hasDomainShape($domain), $domain);
         }
-        self::assertTrue(MailAddress::hasDomainShape(str_repeat('é', 31) . '.de'), '62 bytes is one label');
+    }
+
+    #[Test]
+    public function a_label_long_in_utf8_but_short_in_punycode_is_not_refused(): void
+    {
+        // 32 x ß is 64 UTF-8 bytes; its A-label is 38. Length is the punycode form's to judge.
+        self::assertTrue(MailAddress::hasDomainShape(str_repeat('ß', 32) . '.de'));
     }
 }

@@ -79,8 +79,8 @@ final class MailAddress
      * conversion as SmtpMailTransport, so `ß` stays `ß` rather than `ss`.
      * Without the intl extension the transport sends the domain as it is, so
      * only its shape is checked here: dot-separated labels with no space,
-     * `@` or bracket and no hyphen at either end, standing in for one valid
-     * ASCII domain.
+     * `@` or bracket and no hyphen at either end (not their length, which is
+     * the punycode form's), standing in for one valid ASCII domain.
      */
     private static function asciiDomain(string $domain): ?string
     {
@@ -95,15 +95,16 @@ final class MailAddress
 
     /**
      * A non-ASCII domain's shape, for when intl cannot convert it: each label
-     * holds no space, dot, @ or bracket, has no hyphen at either end and is
-     * at most 63 bytes.
+     * holds no space, dot, @ or bracket and has no hyphen at either end. Its
+     * length is not checked: the 63-octet limit applies to the punycode form,
+     * which cannot be computed without intl.
      *
      * @internal public for its test, which runs where intl is installed
      */
     public static function hasDomainShape(string $domain): bool
     {
         foreach (explode('.', $domain) as $label) {
-            if (strlen($label) > 63 || preg_match('/^[^\s.@\[\]\-](?:[^\s.@\[\]]*[^\s.@\[\]\-])?$/u', $label) !== 1) {
+            if (preg_match('/^[^\s.@\[\]\-](?:[^\s.@\[\]]*[^\s.@\[\]\-])?$/u', $label) !== 1) {
                 return false;
             }
         }
