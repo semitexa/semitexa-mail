@@ -247,8 +247,8 @@ final class MailWorker
         $unwoken = $this->currentQueue === null ? null
             : MailSweepWakeUp::leave($this->currentTransport ?? QueueConfig::defaultTransport(), $this->currentQueue, self::LOST_HANDOFF_SWEEP_SECONDS + 5);
         if ($unwoken !== null) {
-            // Due again soon: a wake-up still on its way then starts a sweep, and that one leaves the next.
-            $this->nextHandoffSweepAt = time() + 60;
+            // Due at once: the next message, a wake-up already on its way too, sweeps and leaves the next.
+            $this->nextHandoffSweepAt = 0;
             $this->log("Could not schedule the next mail sweep: {$unwoken}", 'warning');
         }
 
@@ -292,7 +292,9 @@ final class MailWorker
                 if (microtime(true) >= $until) {
                     break;
                 }
-                $this->processPayloadNow((new QueuedMailMessage(messageId: $abandoned->getId(), takeoverOnly: true))->toJson());
+                // Its tries so far count against the retries: the dead worker's payload is gone.
+                $tried = $this->attemptRepository->countByMessageId($abandoned->getId());
+                $this->processPayloadNow((new QueuedMailMessage(messageId: $abandoned->getId(), attempts: $tried, takeoverOnly: true))->toJson());
             }
         } catch (\Throwable $e) {
             $this->log("Mail lost-handoff sweep failed: {$e->getMessage()}", 'warning');

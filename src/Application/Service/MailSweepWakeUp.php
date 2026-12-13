@@ -22,9 +22,8 @@ use Semitexa\Core\Queue\QueueTransportRegistry;
  * the one left last finds its reader due, since no worker has swept after it.
  *
  * A queue that cannot hold a message back gets none, and is swept at start
- * and after a message, as before. So is one whose publish of it failed, until
- * the next message or start: a sweep whose wake-up was not left is due again
- * a minute later.
+ * and after a message, as before. A sweep whose wake-up was not left is due
+ * again at once: the next message, a wake-up already on its way too, sweeps.
  */
 final class MailSweepWakeUp
 {

@@ -205,17 +205,49 @@ final class MailWorkerTakeoverTest extends TestCase
         self::assertCount(1, $this->messages->listedBefore);
     }
 
-    /** Its sweep left no wake-up: one of another worker's, still on its way, would find this worker not due, and none would follow. */
+    /**
+     * Its sweep left no wake-up: one already on its way, read within the
+     * next minute, found this worker not due, and none followed (review,
+     * mail#35). The next message of any kind sweeps again.
+     */
     #[Test]
-    public function a_wake_up_that_could_not_be_published_makes_the_next_sweep_due_soon(): void
+    public function a_wake_up_that_could_not_be_published_leaves_the_next_message_to_sweep(): void
     {
+        // verify:accept-test-change review on mail#35: due at once, not a minute later
         $this->useQueue(new MailTakeoverDelayedQueueSpy(refuses: true));
         $worker = $this->worker()->withStats(null, 'outbox');
 
         $worker->processPayload('{"type":"other"}');
+        $worker->processPayload('{"type":"mail.sweep"}');
 
         self::assertStringContainsString('Could not schedule the next mail sweep: delayed publish refused', $this->output->fetch());
-        self::assertEqualsWithDelta(time() + 60, (new \ReflectionProperty(MailWorker::class, 'nextHandoffSweepAt'))->getValue($worker), 5);
+        self::assertCount(2, $this->messages->listedBefore, 'the wake-up read early swept too');
+    }
+
+    /**
+     * A dead worker's payload is gone with its retry count: the takeover
+     * started the retries over, and a mail on its last retry was tried three
+     * more times (review, mail#35). Its tries so far count.
+     */
+    #[Test]
+    public function a_takeover_by_the_sweep_keeps_the_retries_the_mail_has_used(): void
+    {
+        $this->messages->store('m-1', 'sending', abandoned: true);
+        MailTransportRegistry::register(new class implements \Semitexa\Mail\Domain\Contract\MailTransportInterface {
+            public function key(): string
+            {
+                return 'fake';
+            }
+
+            public function deliver(\Semitexa\Mail\Domain\Model\PreparedMailMessage $message, MailerConfig $config): \Semitexa\Mail\Domain\Model\MailTransportResult
+            {
+                return new \Semitexa\Mail\Domain\Model\MailTransportResult(status: \Semitexa\Mail\Domain\Enum\MailTransportStatus::Deferred, errorMessage: '451 try later');
+            }
+        });
+
+        $this->worker(triedSoFar: 3)->processPayload('{"type":"other"}');
+
+        self::assertSame('failed', $this->messages->status('m-1'), 'out of retries, not a fourth');
     }
 
     #[Test]
@@ -251,7 +283,7 @@ final class MailWorkerTakeoverTest extends TestCase
     }
 
     /** $sweeping false: the sweep is not due, so only the message itself is processed. */
-    private function worker(bool $sweeping = true): MailWorker
+    private function worker(bool $sweeping = true, int $triedSoFar = 0): MailWorker
     {
         $config = new class implements MailerConfigResolverInterface {
             public function resolve(?string $tenantId = null, ?string $mailerKey = null): MailerConfig
@@ -259,7 +291,11 @@ final class MailWorkerTakeoverTest extends TestCase
                 return new MailerConfig(driver: 'fake', queue: 'outbox');
             }
         };
-        $attempts = new class implements MailAttemptRepositoryInterface {
+        $attempts = new class($triedSoFar) implements MailAttemptRepositoryInterface {
+            public function __construct(private readonly int $tried)
+            {
+            }
+
             public function save(MailAttempt $entity): MailAttempt
             {
                 return $entity;
@@ -272,7 +308,7 @@ final class MailWorkerTakeoverTest extends TestCase
 
             public function countByMessageId(string $messageId): int
             {
-                return 0;
+                return $this->tried;
             }
         };
         $worker = new MailWorker(

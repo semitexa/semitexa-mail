@@ -180,6 +180,40 @@ final class MailSmallFixesTest extends TestCase
         return [$process, (int) substr($address, strrpos($address, ':') + 1)];
     }
 
+    /**
+     * Each reply comes within MAIL_TIMEOUT, but the conversation as a whole
+     * runs past its limit: a delivery still running at the takeover window
+     * would be taken over and sent again (review, mail#35).
+     */
+    #[Test]
+    public function a_conversation_that_outlasts_its_limit_stops_though_every_reply_came_in_time(): void
+    {
+        $script = '$s = stream_socket_server("tcp://127.0.0.1:0"); fwrite(STDOUT, stream_socket_get_name($s, false) . "\n"); fflush(STDOUT);'
+            . '$c = stream_socket_accept($s, 10); fwrite($c, "220 test ESMTP\r\n"); $data = false;'
+            . 'while (($l = fgets($c)) !== false) { if ($data) { if (rtrim($l, "\r\n") === ".") { $data = false; usleep(700000); fwrite($c, "250 queued\r\n"); } continue; }'
+            . '$u = strtoupper(trim($l)); usleep(700000);'
+            . 'if (str_starts_with($u, "EHLO")) { fwrite($c, "250 test\r\n"); }'
+            . 'elseif ($u === "DATA") { $data = true; fwrite($c, "354 go\r\n"); }'
+            . 'elseif ($u === "QUIT") { fwrite($c, "221 bye\r\n"); break; } else { fwrite($c, "250 ok\r\n"); } }';
+        $process = proc_open([PHP_BINARY, '-r', $script], [1 => ['pipe', 'w'], 2 => ['pipe', 'w']], $pipes);
+        self::assertIsResource($process);
+        $address = trim((string) fgets($pipes[1]));
+        $port = (int) substr($address, strrpos($address, ':') + 1);
+        $started = microtime(true);
+        try {
+            $result = (new \Semitexa\Mail\Application\Service\SmtpMailTransport(conversationSeconds: 2))
+                ->deliver($this->message(), new \Semitexa\Mail\Domain\Model\MailerConfig(host: '127.0.0.1', port: $port, timeoutSeconds: 5));
+        } finally {
+            proc_terminate($process);
+            proc_close($process);
+        }
+
+        // Cut before the final dot: nothing was sent, and the worker retries it.
+        self::assertSame('deferred', $result->status->value);
+        self::assertStringContainsString('2 s a whole SMTP conversation may take', (string) $result->errorMessage);
+        self::assertLessThan(3.5, microtime(true) - $started, 'stopped at the limit, not after every reply');
+    }
+
     /** One address refused for good (a mistyped cc) failed the mail for everyone. */
     #[Test]
     public function a_recipient_refused_for_good_is_skipped_and_reported_and_the_others_get_the_mail(): void
