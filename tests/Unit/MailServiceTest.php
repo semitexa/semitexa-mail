@@ -269,6 +269,57 @@ final class MailServiceTest extends TestCase
         self::assertSame(0, $this->fake->count());
     }
 
+    /** @return iterable<string, array{string, string}> */
+    public static function badAddresses(): iterable
+    {
+        foreach (['not-an-address', 'john@', '@example.com', 'a b@example.com', ''] as $address) {
+            foreach (['to', 'cc', 'bcc', 'from', 'replyTo'] as $field) {
+                yield "{$field} '{$address}'" => [$field, $address];
+            }
+        }
+    }
+
+    /** 'not-an-address' was stored, queued and refused by the SMTP server later; an empty address among valid ones was dropped. */
+    #[Test]
+    #[DataProvider('badAddresses')]
+    public function an_address_that_is_not_one_fails_the_mail_with_its_role_named(string $field, string $address): void
+    {
+        $envelope = $this->envelope(subject: 'x', text: 'y');
+        $bad = new MailRecipient($address);
+        match ($field) {
+            'to' => $envelope->to[] = $bad,
+            'cc' => $envelope->cc = [$bad],
+            'bcc' => $envelope->bcc = [$bad],
+            'from' => $envelope->from = $bad,
+            'replyTo' => $envelope->replyTo = $bad,
+            default => throw new \LogicException($field),
+        };
+
+        $result = $this->service()->send($envelope, $this->now());
+
+        self::assertSame(MailDispatchStatus::Failed, $result->status);
+        self::assertSame('invalid_recipient', $result->errorCode);
+        $role = ['replyTo' => 'reply-to'][$field] ?? $field;
+        self::assertStringStartsWith("The {$role} address '{$address}' cannot be sent to:", (string) $result->errorMessage);
+        self::assertSame(0, $this->messages->count(), 'nothing stored');
+        self::assertSame(0, $this->fake->count());
+    }
+
+    #[Test]
+    public function international_dotless_and_literal_addresses_are_sent(): void
+    {
+        // 32 x ß is 64 ASCII characters under transitional IDNA (ss...), past a label's limit; nontransitional keeps it valid.
+        foreach (['user@' . str_repeat('ß', 32) . '.de', 'user@пошта.укр', 'user@xn--80a1acn3a.xn--j1amh', 'андрій@example.test', 'root@localhost', 'ops@[10.0.0.1]'] as $address) {
+            $envelope = $this->envelope(subject: 'x', text: 'y');
+            $envelope->to = [new MailRecipient($address)];
+
+            $result = $this->service()->send($envelope, $this->now());
+
+            self::assertNull($result->errorCode, $address . ': ' . $result->errorMessage);
+            self::assertNotNull($result->messageId, $address . ' was stored');
+        }
+    }
+
     /** A recipient's name that is not UTF-8 threw a JsonException out of send() as the row was stored. */
     #[Test]
     public function a_recipient_name_that_is_not_utf8_fails_the_mail_before_anything_is_stored(): void
