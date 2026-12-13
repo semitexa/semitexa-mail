@@ -8,7 +8,8 @@ use Semitexa\Core\Environment;
 use Semitexa\Mail\Exception\MailTlsException;
 use Semitexa\Mail\Exception\SmtpException;
 
-use Semitexa\Mail\Domain\Contract\MailTransportInterface;
+use Semitexa\Mail\Domain\Contract\MailClaimedDeliveryInterface;
+use Semitexa\Mail\Domain\Contract\MailDeliveryClaimInterface;
 use Semitexa\Mail\Application\Service\MimeBuilder;
 use Semitexa\Mail\Domain\Model\MailerConfig;
 use Semitexa\Mail\Domain\Enum\MailErrorCode;
@@ -17,7 +18,7 @@ use Semitexa\Mail\Domain\Enum\MailTransportStatus;
 use Semitexa\Mail\Domain\Model\PreparedMailMessage;
 use Semitexa\Mail\Domain\Model\MailRecipient;
 
-final class SmtpMailTransport implements MailTransportInterface
+final class SmtpMailTransport implements MailClaimedDeliveryInterface
 {
     private readonly MimeBuilder $mimeBuilder;
 
@@ -41,11 +42,22 @@ final class SmtpMailTransport implements MailTransportInterface
      */
     public const int CONVERSATION_SECONDS = 600;
 
-    /** @var array<int, array{float, int}> socket id => [when its conversation ends, its read timeout] */
+    /** No read waits longer than this before the time left and the worker's hold are looked at again. */
+    public const float CHECK_SECONDS = 10.0;
+
+    /** The message goes out in pieces of this size, the same looked at between them. */
+    private const WRITE_BYTES = 65536;
+
+    /**
+     * @var array<int, array{float, int, ?MailDeliveryClaimInterface, string, bool}> socket id =>
+     *      [when its conversation ends, its read timeout, the worker's hold, bytes read past the last reply, the final dot is out]
+     */
     private array $sockets = [];
 
-    public function __construct(private readonly int $conversationSeconds = self::CONVERSATION_SECONDS)
-    {
+    public function __construct(
+        private readonly int $conversationSeconds = self::CONVERSATION_SECONDS,
+        private readonly float $checkSeconds = self::CHECK_SECONDS,
+    ) {
         $this->mimeBuilder = new MimeBuilder();
     }
 
@@ -55,6 +67,23 @@ final class SmtpMailTransport implements MailTransportInterface
     }
 
     public function deliver(PreparedMailMessage $message, MailerConfig $config): MailTransportResult
+    {
+        return $this->converse($message, $config, null);
+    }
+
+    /**
+     * The hold is renewed between the steps and during every wait, and the
+     * conversation stops where it is once the hold is lost. The final dot is
+     * what makes a delivery of it: it goes out only after a renewal made at
+     * that moment, so however long anything before it took (a server that
+     * reads the message slowly), a mail taken over meanwhile is not completed.
+     */
+    public function deliverWhileHeld(PreparedMailMessage $message, MailerConfig $config, MailDeliveryClaimInterface $claim): MailTransportResult
+    {
+        return $this->converse($message, $config, $claim);
+    }
+
+    private function converse(PreparedMailMessage $message, MailerConfig $config, ?MailDeliveryClaimInterface $claim): MailTransportResult
     {
         $socket = null;
         // From here, not from the connection: a slow connect counts too.
@@ -74,7 +103,7 @@ final class SmtpMailTransport implements MailTransportInterface
             $message = self::withAsciiDomains($message);
             $mime = $this->mimeBuilder->build($message);
 
-            $socket = $this->connect($config, $encryption, $endsAt);
+            $socket = $this->connect($config, $encryption, $endsAt, $claim);
             $this->readResponse($socket, 220);
 
             $ehlo = $this->sendEhlo($socket);
@@ -97,6 +126,8 @@ final class SmtpMailTransport implements MailTransportInterface
                 if (@stream_socket_enable_crypto($socket, true, STREAM_CRYPTO_METHOD_TLSv1_2_CLIENT | STREAM_CRYPTO_METHOD_TLSv1_3_CLIENT) !== true) {
                     throw new MailTlsException("STARTTLS with {$config->host} failed: " . (error_get_last()['message'] ?? 'certificate not trusted, or no common TLS version'));
                 }
+                // Whatever came in plain text after the 220 is not the server's word over TLS.
+                $this->sockets[(int) $socket][3] = '';
                 $ehlo = $this->sendEhlo($socket);
             }
 
@@ -176,14 +207,27 @@ final class SmtpMailTransport implements MailTransportInterface
             $data = $mime['headers'] . "\r\n" . $mime['body'];
 
             // Dot-stuffing
-            $data = str_replace("\r\n.", "\r\n..", $data);
+            $data = str_replace("\r\n.", "\r\n..", $data) . "\r\n";
 
-            $payload = $data . "\r\n.\r\n";
+            // In pieces, and the final dot apart. One write of it all waited
+            // as long as the server took to read it, past the conversation's
+            // limit and the takeover window, and then sent the dot: the mail
+            // was delivered here and by the worker that had taken it over.
             // Cut short, the server never got the final dot: not delivered,
             // and retried as a network error, not taken for a mail that may be.
-            if (@fwrite($socket, $payload) !== strlen($payload)) {
+            for ($at = 0, $length = strlen($data); $at < $length; $at += self::WRITE_BYTES) {
+                $this->stillMine($socket);
+                $piece = substr($data, $at, self::WRITE_BYTES);
+                if (@fwrite($socket, $piece) !== strlen($piece)) {
+                    throw new SmtpException('Connection lost while sending the message', 0, '');
+                }
+            }
+            $this->stillMine($socket, now: true);
+            if (@fwrite($socket, ".\r\n") !== 3) {
                 throw new SmtpException('Connection lost while sending the message', 0, '');
             }
+            // Nothing stops it now: the hold is only kept while the reply is waited for.
+            $this->sockets[(int) $socket][4] = true;
             // The reply to the final dot can be slow (a content filter): cut
             // off at MAIL_TIMEOUT, a mail the server then accepted was sent
             // again. Without any reply the
@@ -275,7 +319,7 @@ final class SmtpMailTransport implements MailTransportInterface
     /**
      * @return resource
      */
-    private function connect(MailerConfig $config, ?string $encryption, float $endsAt)
+    private function connect(MailerConfig $config, ?string $encryption, float $endsAt, ?MailDeliveryClaimInterface $claim)
     {
         $protocol = $encryption === 'ssl' ? 'ssl' : 'tcp';
         $address = "{$protocol}://{$config->host}:{$config->port}";
@@ -309,7 +353,7 @@ final class SmtpMailTransport implements MailTransportInterface
             throw new SmtpException("Connection failed: {$reason} ({$errno})", 0, '');
         }
 
-        $this->sockets[(int) $socket] = [$endsAt, $config->timeoutSeconds];
+        $this->sockets[(int) $socket] = [$endsAt, $config->timeoutSeconds, $claim, '', false];
         $this->readTimeout($socket, $config->timeoutSeconds);
 
         return $socket;
@@ -377,31 +421,76 @@ final class SmtpMailTransport implements MailTransportInterface
     }
 
     /**
+     * Before more of the message goes out: the conversation still has time,
+     * and the mail is still this worker's. $now asks the row itself, not the
+     * last answer.
+     *
+     * @param resource $socket
+     */
+    private function stillMine($socket, bool $now = false): void
+    {
+        [$endsAt, $readSeconds, $claim] = $this->sockets[(int) $socket];
+        if ($claim !== null && !$claim->renew($now)) {
+            throw new SmtpException('Stopped before the message was complete: this worker no longer holds the mail (another took it over), or could not confirm that it does.', 0, '');
+        }
+        // After the renewal, which takes its own time at the database.
+        $left = $endsAt - microtime(true);
+        if ($left <= 0) {
+            throw new SmtpException("Not done within the {$this->conversationSeconds} s a whole SMTP conversation may take", 0, '');
+        }
+        stream_set_timeout($socket, max(1, (int) ceil(min($left, $readSeconds))));
+    }
+
+    /**
+     * Read in pieces, as they come, never by the line: a server that sends a
+     * reply a byte at a time kept one fgets() waiting without end, each byte
+     * inside the read timeout, past the conversation's limit and the takeover
+     * window. Between the pieces the time left is looked at, and the worker's
+     * hold renewed.
+     *
      * @param resource $socket
      */
     private function readResponse($socket, int $expectedCode): string
     {
+        $id = (int) $socket;
         $response = '';
+        $idleUntil = microtime(true) + $this->sockets[$id][1];
         while (true) {
-            // No read may wait past the conversation's end.
-            [$endsAt, $readSeconds] = $this->sockets[(int) $socket] ?? [INF, 0];
-            $left = $endsAt - microtime(true);
-            if ($left <= 0) {
-                throw new SmtpException("No reply within the {$this->conversationSeconds} s a whole SMTP conversation may take", 0, $response);
+            while (($line = $this->line($id)) !== null) {
+                $response .= $line;
+                // Multi-line response continues with "code-", ends with "code "
+                if (isset($line[3]) && $line[3] !== '-') {
+                    break 2;
+                }
             }
-            if ($left < $readSeconds) {
-                stream_set_timeout($socket, max(1, (int) ceil($left)));
+            [$endsAt, $readSeconds, $claim, , $dotOut] = $this->sockets[$id];
+            // After the final dot the reply is waited for whatever the hold says: the server has the mail.
+            if ($claim !== null && !$claim->renew() && !$dotOut) {
+                throw new SmtpException('Stopped before the message was sent: this worker no longer holds the mail (another took it over), or could not confirm that it does.', 0, $response);
             }
-            $line = fgets($socket, 4096);
-            if ($line === false) {
+            // After the renewal, which takes its own time at the database. No read may wait past the conversation's end.
+            $now = microtime(true);
+            if ($endsAt <= $now) {
+                throw new SmtpException("Not done within the {$this->conversationSeconds} s a whole SMTP conversation may take", 0, $response);
+            }
+            if ($idleUntil <= $now) {
                 throw new SmtpException('Connection lost reading response', 0, $response);
             }
-            $response .= $line;
-            // Multi-line response continues with "code-", ends with "code "
-            if (isset($line[3]) && $line[3] !== '-') {
-                break;
+            $wait = min($endsAt - $now, $idleUntil - $now, $this->checkSeconds);
+            stream_set_timeout($socket, (int) $wait, max(1000, (int) (($wait - (int) $wait) * 1_000_000)));
+            $piece = fread($socket, 4096);
+            if ($piece === false || $piece === '') {
+                // A wait that ran out comes round again; anything else is the end of the connection.
+                if (stream_get_meta_data($socket)['timed_out']) {
+                    continue;
+                }
+                throw new SmtpException('Connection lost reading response', 0, $response);
             }
+            $this->sockets[$id][3] .= $piece;
+            $idleUntil = microtime(true) + $readSeconds;
         }
+        // The waits above were short ones: what follows (a write, the TLS handshake) has the read timeout again.
+        stream_set_timeout($socket, max(1, (int) ceil(min($this->sockets[$id][0] - microtime(true), $this->sockets[$id][1]))));
 
         $code = (int) substr($response, 0, 3);
         if ($code !== $expectedCode) {
@@ -409,6 +498,22 @@ final class SmtpMailTransport implements MailTransportInterface
         }
 
         return $response;
+    }
+
+    /** The next whole line read from the socket and not yet taken; one without an end is cut at 4095 bytes, as fgets() cut it. */
+    private function line(int $id): ?string
+    {
+        $buffer = $this->sockets[$id][3];
+        $end = strpos($buffer, "\n");
+        if ($end === false) {
+            if (strlen($buffer) < 4095) {
+                return null;
+            }
+            $end = 4094;
+        }
+        $this->sockets[$id][3] = substr($buffer, $end + 1);
+
+        return substr($buffer, 0, $end + 1);
     }
 
     /**

@@ -118,6 +118,14 @@ final readonly class MailMessageResource
 
         #[Column(type: MySqlType::Varchar, length: 255, nullable: true)]
         public ?string $reply_to_name = null,
+
+        /**
+         * Whose a `sending` row is: written by the claim that took it, in that
+         * claim's own conditional write, and matched by its holder's renewals
+         * and outcome. Null on a row no worker has claimed since a save().
+         */
+        #[Column(type: MySqlType::Varchar, length: 32, nullable: true)]
+        public ?string $claim_token = null,
     ) {
     }
 
