@@ -286,7 +286,11 @@ class MailMessageRepository implements MailRepositoryInterface, MailRetentionInt
             // the row, so one claimed and not published (its mailer cannot be
             // resolved) goes to the back. Ordered by created_at, more such rows
             // than one batch holds kept every later lost mail out for good.
-            'SELECT id FROM mail_messages WHERE ' . self::LOST_HANDOFF . ' ORDER BY updated_at, id LIMIT ' . max(1, min($limit, 500)),
+            // No `sending` row: this repository has the takeover, which finds
+            // those (abandonedSending) and records the dead try. Listed here
+            // and passed over by the worker, they filled the batch, and with
+            // 100 of them no queued mail was recovered until they drained.
+            'SELECT id FROM mail_messages WHERE ' . self::LOST_HANDOFF . " AND status <> 'sending' ORDER BY updated_at, id LIMIT " . max(1, min($limit, 500)),
             self::untouched($untouchedSince),
         )->rows, 'id');
 

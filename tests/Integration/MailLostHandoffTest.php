@@ -286,13 +286,15 @@ final class MailLostHandoffTest extends TestCase
         }
 
         self::assertSame(
-            [['mail-handoff', $lost->getId(), 0, true], ['mail-handoff', $pending->getId(), 0, true], ['mail-handoff', $crashed->getId(), 0, true]],
+            [['mail-handoff', $lost->getId(), 0, true], ['mail-handoff', $pending->getId(), 0, true]],
             array_map(static fn (array $p): array => [$p[0], $p[1]['messageId'] ?? null, $p[1]['attempts'] ?? null, $p[1]['recoveryOnly'] ?? null], $queue->published),
-            'each lost mail once, the one its dead worker left `sending` too; not the attempted, the null-driver, the recent or the freshly taken one',
+            // verify:accept-test-change idea-mail-lost-handoff-list-skips-sending: a `sending` row a dead worker left is the takeover's (abandonedSending), not this list's
+            'each lost mail once; not the attempted, the null-driver, the recent one, or a `sending` one, which the takeover finds',
         );
         self::assertSame('queued', $this->repository->findById($lost->getId())?->getStatus());
         self::assertSame('pending', $this->repository->findById($pending->getId())?->getStatus());
-        self::assertSame('queued', $this->repository->findById($crashed->getId())?->getStatus(), 'waiting again for the copy just published');
+        self::assertSame('sending', $this->repository->findById($crashed->getId())?->getStatus(), 'left to the takeover');
+        self::assertContains($crashed->getId(), $this->ours($this->repository->abandonedSending(new \DateTimeImmutable('-900 seconds'), 500)), 'which lists it');
     }
 
     /**
@@ -376,7 +378,9 @@ final class MailLostHandoffTest extends TestCase
         // A sweep with a 5-minute window: a `sending` row still waits out the takeover window.
         $cutoff = new \DateTimeImmutable('-5 minutes');
 
-        self::assertSame([$abandoned->getId()], $this->ours($this->repository->lostHandoffs($cutoff, 500)));
+        // verify:accept-test-change idea-mail-lost-handoff-list-skips-sending: the takeover lists a dead worker's `sending` row; this list holds none
+        self::assertContains($abandoned->getId(), $this->ours($this->repository->abandonedSending(new \DateTimeImmutable('-900 seconds'), 500)));
+        self::assertSame([], $this->ours($this->repository->lostHandoffs($cutoff, 500)), 'the takeover finds it, so this list does not');
         self::assertFalse($this->repository->claimLostHandoff($fresh, $cutoff));
         self::assertFalse($this->repository->claimLostHandoff($attempted, $cutoff));
         self::assertFalse($this->repository->claimLostHandoff($sink, $cutoff));
