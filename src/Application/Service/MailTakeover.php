@@ -4,11 +4,16 @@ declare(strict_types=1);
 
 namespace Semitexa\Mail\Application\Service;
 
+use Semitexa\Mail\Domain\Contract\MailAbandonedSendingInterface;
 use Semitexa\Mail\Domain\Contract\MailAttemptRepositoryInterface;
+use Semitexa\Mail\Domain\Contract\MailRepositoryInterface;
+use Semitexa\Mail\Domain\Enum\MailDispatchStatus;
 use Semitexa\Mail\Domain\Enum\MailErrorCode;
+use Semitexa\Mail\Domain\Enum\MailMessageStatus;
 use Semitexa\Mail\Domain\Enum\MailTransportStatus;
 use Semitexa\Mail\Domain\Model\MailAttempt;
 use Semitexa\Mail\Domain\Model\MailMessage;
+use Semitexa\Mail\Domain\Model\MailDispatchResult;
 
 /**
  * The try a takeover replaces. The worker that held the mail wrote no outcome
@@ -78,5 +83,29 @@ final class MailTakeover
         return $inARow >= self::GIVE_UP_AFTER
             ? "{$inARow} workers in a row took this mail and wrote no outcome (each died or stalled): it is not tried again. It may have been delivered."
             : null;
+    }
+
+    /**
+     * A same-key send() that claimed $abandoned back from a dead worker takes
+     * that worker's try over too: recorded and counted like the worker's own
+     * takeover. Null to go on delivering; the failure, written, to stop.
+     */
+    public static function giveUp(MailMessage $abandoned, MailRepositoryInterface $rows, MailAttemptRepositoryInterface $attempts): ?MailDispatchResult
+    {
+        if ($abandoned->getStatus() !== MailMessageStatus::Sending->value || !$rows instanceof MailAbandonedSendingInterface) {
+            return null;
+        }
+        $stop = self::record($abandoned, $attempts);
+        if ($stop === null) {
+            return null;
+        }
+        $code = MailErrorCode::UnknownTransportError->value;
+        try {
+            $rows->save($abandoned->with(['status' => MailMessageStatus::Failed->value, 'errorCode' => $code, 'errorMessage' => $stop]));
+        } catch (\Throwable) {
+            return null; // Unsaved, the stop is not real: deliver as before.
+        }
+
+        return new MailDispatchResult(status: MailDispatchStatus::Failed, messageId: $abandoned->getId(), errorCode: $code, errorMessage: $stop);
     }
 }

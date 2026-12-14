@@ -288,7 +288,7 @@ final class MailService implements MailServiceInterface
             MailMessageStatus::Sending->value => $this->claimAbandoned($existing)
                 // Its sender or worker died before delivering it: answered
                 // Queued for good, it was never delivered.
-                ? $this->takeOver($existing->with(['status' => MailMessageStatus::Pending->value]), $options, $config)
+                ? (MailTakeover::giveUp($existing, $this->mailRepository, $this->attemptRepository) ?? $this->takeOver($existing->with(['status' => MailMessageStatus::Pending->value]), $options, $config))
                 : new MailDispatchResult(status: MailDispatchStatus::Queued, messageId: $id),
             MailMessageStatus::Queued->value => new MailDispatchResult(status: MailDispatchStatus::Queued, messageId: $id),
             // Deferred has a retry on the queue already, unless the queue is

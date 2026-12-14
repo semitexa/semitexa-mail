@@ -15,6 +15,7 @@ use Semitexa\Core\Queue\QueueTransportRegistry;
 use Semitexa\Mail\Application\Service\AttachmentResolver;
 use Semitexa\Mail\Application\Service\FakeMailTransport;
 use Semitexa\Mail\Application\Service\MailService;
+use Semitexa\Mail\Application\Service\MailTakeover;
 use Semitexa\Mail\Application\Service\MailTransportRegistry;
 use Semitexa\Mail\Application\Service\MailWorker;
 use Semitexa\Mail\Domain\Contract\MailAttemptRepositoryInterface;
@@ -252,6 +253,49 @@ final class MailServiceTest extends TestCase
         self::assertSame(MailDispatchStatus::Queued, $this->service()->send($live, $this->now())->status, 'a worker may still be on it');
         self::assertSame(MailDispatchStatus::Sent, $this->service()->send($old, $this->now())->status, 'and it is sent once');
         self::assertSame(1, $this->fake->count());
+    }
+
+    /** The worker counted its own takeovers; a same-key send() that took the row from a dead worker counted none. */
+    #[Test]
+    public function a_resend_that_takes_a_mail_from_its_third_dead_worker_fails_it_instead_of_sending(): void
+    {
+        $this->messages->save(new MailMessage(
+            id: 'receipt-dead', tenantId: null, status: 'sending', driver: 'fake', fromEmail: 'noreply@example.test', subject: 'Receipt',
+            to: [['email' => 'ada@example.test', 'name' => 'Ada']], textBody: 'Paid', idempotencyKey: 'receipt-dead',
+            updatedAt: new \DateTimeImmutable('-1 hour'),
+        ));
+        foreach ([1, 2] as $no) {
+            $this->attempts->save(new MailAttempt(
+                id: "a{$no}", tenantId: null, mailMessageId: 'receipt-dead', attemptNo: $no, driver: 'fake', status: 'failed',
+                startedAt: new \DateTimeImmutable(), providerStatus: MailTakeover::ABANDONED,
+            ));
+        }
+        $envelope = $this->envelope(subject: 'Receipt', text: 'Paid');
+        $envelope->idempotencyKey = 'receipt-dead';
+
+        $result = $this->service()->send($envelope, $this->now());
+
+        self::assertSame(MailDispatchStatus::Failed, $result->status);
+        self::assertSame('unknown_transport_error', $result->errorCode);
+        self::assertSame(0, $this->fake->count(), 'not sent a fourth time');
+        self::assertCount(3, $this->attempts->saved, 'the dead try is recorded');
+        self::assertSame('failed', $this->messages->findById('receipt-dead')?->getStatus());
+    }
+
+    #[Test]
+    public function a_resend_that_takes_a_mail_from_one_dead_worker_records_the_try_and_sends(): void
+    {
+        $this->messages->save(new MailMessage(
+            id: 'receipt-once', tenantId: null, status: 'sending', driver: 'fake', fromEmail: 'noreply@example.test', subject: 'Receipt',
+            to: [['email' => 'ada@example.test', 'name' => 'Ada']], textBody: 'Paid', idempotencyKey: 'receipt-once',
+            updatedAt: new \DateTimeImmutable('-1 hour'),
+        ));
+        $envelope = $this->envelope(subject: 'Receipt', text: 'Paid');
+        $envelope->idempotencyKey = 'receipt-once';
+
+        self::assertSame(MailDispatchStatus::Sent, $this->service()->send($envelope, $this->now())->status);
+        self::assertSame(1, $this->fake->count());
+        self::assertSame(MailTakeover::ABANDONED, $this->attempts->saved[0]->getProviderStatus());
     }
 
     #[Test]
@@ -1360,8 +1404,28 @@ final class MailServiceRenderer implements MailTemplateRendererInterface
     }
 }
 
-final class MailServiceMessages implements MailRepositoryInterface, MailRecoveryInterface, \Semitexa\Mail\Domain\Contract\MailSendingClaimInterface, \Semitexa\Mail\Domain\Contract\MailOutcomeGuardInterface, \Semitexa\Mail\Domain\Contract\MailResendClaimInterface, \Semitexa\Mail\Domain\Contract\MailRecoveryClaimInterface
+final class MailServiceMessages implements MailRepositoryInterface, MailRecoveryInterface, \Semitexa\Mail\Domain\Contract\MailSendingClaimInterface, \Semitexa\Mail\Domain\Contract\MailOutcomeGuardInterface, \Semitexa\Mail\Domain\Contract\MailResendClaimInterface, \Semitexa\Mail\Domain\Contract\MailRecoveryClaimInterface, \Semitexa\Mail\Domain\Contract\MailAbandonedSendingInterface
 {
+    public function abandonedSending(\DateTimeImmutable $abandonedBefore, int $limit): array
+    {
+        return [];
+    }
+
+    public function claimAbandonedSending(MailMessage $message, \DateTimeImmutable $abandonedBefore): bool
+    {
+        return false;
+    }
+
+    public function lostHandoffs(\DateTimeImmutable $cutoff, int $limit): array
+    {
+        return [];
+    }
+
+    public function claimLostHandoff(MailMessage $message, \DateTimeImmutable $cutoff): bool
+    {
+        return false;
+    }
+
     /** Called once, just before the next sending claim of either kind: what another worker did since the row was read. */
     public ?\Closure $beforeClaim = null;
 
