@@ -340,6 +340,7 @@ final class MailWorker
         // or is sending it now: a redelivery while the first worker was still
         // on it delivered the mail twice. A `sending` row untouched for
         // ABANDONED_AFTER_SECONDS is a worker that died, and is taken over.
+        $wasSending = $mailMessage->getStatus() === MailMessageStatus::Sending->value;
         $mailMessage = $mailMessage->with([
             'status' => MailMessageStatus::Sending->value,
             'lastAttemptAt' => new \DateTimeImmutable(),
@@ -393,7 +394,8 @@ final class MailWorker
             $this->log("Mail message '{$message->messageId}' is sent, or another worker's, by now — skipping.", 'info');
             return;
         }
-        if ($message->takeoverOnly && $abandoned !== null && ($stop = MailTakeover::record($mailMessage, $this->attemptRepository)) !== null) {
+        // Any copy that took a `sending` row took a dead worker's try (a live one's row cannot be claimed): counted.
+        if ($wasSending && $abandoned !== null && ($stop = MailTakeover::record($mailMessage, $this->attemptRepository)) !== null) {
             $this->failMessage($claim, $mailMessage, MailErrorCode::UnknownTransportError->value, $stop);
             return;
         }

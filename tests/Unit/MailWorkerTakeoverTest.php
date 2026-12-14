@@ -295,6 +295,33 @@ final class MailWorkerTakeoverTest extends TestCase
         self::assertStringContainsString('"recoveryOnly":true', $this->queue->published[0][1] ?? '');
     }
 
+    /** An ordinary copy that wins the claim on an abandoned row takes a dead worker's try too: it counts toward the limit. */
+    #[Test]
+    public function an_ordinary_copy_that_takes_an_abandoned_row_counts_the_dead_try(): void
+    {
+        $this->attempt('m-1', MailTakeover::ABANDONED);
+        $this->attempt('m-1', MailTakeover::ABANDONED);
+        $this->messages->store('m-1', 'sending', abandoned: true);
+
+        $this->worker(sweeping: false)->processPayload((new QueuedMailMessage(messageId: 'm-1'))->toJson());
+
+        self::assertSame([], $this->sent(), 'the third death in a row: not dispatched');
+        self::assertSame('failed', $this->messages->status('m-1'));
+        self::assertSame(1, $this->messages->sendingClaims, 'through the ordinary claim');
+    }
+
+    /** A queued row taken by an ordinary copy is no takeover: nothing recorded. */
+    #[Test]
+    public function an_ordinary_copy_of_a_queued_row_records_no_dead_try(): void
+    {
+        $this->messages->store('m-1', 'queued');
+
+        $this->worker(sweeping: false)->processPayload((new QueuedMailMessage(messageId: 'm-1'))->toJson());
+
+        self::assertSame(['m-1'], $this->sent());
+        self::assertSame([null], array_map(static fn (MailAttempt $a): ?string => $a->getProviderStatus(), $this->attempts), 'only the finished try');
+    }
+
     private function attempt(string $messageId, ?string $providerStatus): void
     {
         $now = new \DateTimeImmutable();
