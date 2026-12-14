@@ -86,26 +86,27 @@ final class MailTakeover
     }
 
     /**
-     * A same-key send() that claimed $abandoned back from a dead worker takes
-     * that worker's try over too: recorded and counted like the worker's own
-     * takeover. Null to go on delivering; the failure, written, to stop.
+     * A same-key send() that took $held back from a dead worker, and now holds
+     * it (`sending`, taken for delivery), takes that worker's try over too:
+     * recorded and counted like the worker's own takeover. Null to go on
+     * delivering; the failure, written, to stop.
      */
-    public static function giveUp(MailMessage $abandoned, MailRepositoryInterface $rows, MailAttemptRepositoryInterface $attempts): ?MailDispatchResult
+    public static function giveUp(MailMessage $held, MailRepositoryInterface $rows, MailAttemptRepositoryInterface $attempts): ?MailDispatchResult
     {
-        if ($abandoned->getStatus() !== MailMessageStatus::Sending->value || !$rows instanceof MailAbandonedSendingInterface) {
+        if (!$rows instanceof MailAbandonedSendingInterface) {
             return null;
         }
-        $stop = self::record($abandoned, $attempts);
+        $stop = self::record($held, $attempts);
         if ($stop === null) {
             return null;
         }
         $code = MailErrorCode::UnknownTransportError->value;
         try {
-            $rows->save($abandoned->with(['status' => MailMessageStatus::Failed->value, 'errorCode' => $code, 'errorMessage' => $stop]));
+            $rows->save($held->with(['status' => MailMessageStatus::Failed->value, 'errorCode' => $code, 'errorMessage' => $stop]));
         } catch (\Throwable) {
             return null; // Unsaved, the stop is not real: deliver as before.
         }
 
-        return new MailDispatchResult(status: MailDispatchStatus::Failed, messageId: $abandoned->getId(), errorCode: $code, errorMessage: $stop);
+        return new MailDispatchResult(status: MailDispatchStatus::Failed, messageId: $held->getId(), errorCode: $code, errorMessage: $stop);
     }
 }

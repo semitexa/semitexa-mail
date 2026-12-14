@@ -282,6 +282,34 @@ final class MailServiceTest extends TestCase
         self::assertSame('failed', $this->messages->findById('receipt-dead')?->getStatus());
     }
 
+    /** CodeRabbit on #38: the stop was written before the row was held, over a delivery another worker had just made. */
+    #[Test]
+    public function a_worker_that_delivers_the_claimed_mail_first_keeps_its_outcome_and_nothing_is_counted(): void
+    {
+        $this->messages->save(new MailMessage(
+            id: 'receipt-raced', tenantId: null, status: 'sending', driver: 'fake', fromEmail: 'noreply@example.test', subject: 'Receipt',
+            to: [['email' => 'ada@example.test', 'name' => 'Ada']], textBody: 'Paid', idempotencyKey: 'receipt-raced',
+            updatedAt: new \DateTimeImmutable('-1 hour'),
+        ));
+        foreach ([1, 2] as $no) {
+            $this->attempts->save(new MailAttempt(
+                id: "r{$no}", tenantId: null, mailMessageId: 'receipt-raced', attemptNo: $no, driver: 'fake', status: 'failed',
+                startedAt: new \DateTimeImmutable(), providerStatus: MailTakeover::ABANDONED,
+            ));
+        }
+        // Right after our claim, a worker's ordinary claim takes the `pending` row and sends it.
+        $this->messages->afterClaim = static function (MailServiceMessages $messages): void {
+            $messages->save(($messages->byId('receipt-raced') ?? self::fail('not stored'))->with(['status' => 'sent']));
+        };
+        $envelope = $this->envelope(subject: 'Receipt', text: 'Paid');
+        $envelope->idempotencyKey = 'receipt-raced';
+
+        self::assertSame(MailDispatchStatus::Queued, $this->service()->send($envelope, $this->now())->status);
+        self::assertSame('sent', $this->messages->byId('receipt-raced')?->getStatus(), 'the delivery stands');
+        self::assertCount(2, $this->attempts->saved, 'no dead try recorded by a send() that did not hold the row');
+        self::assertSame(0, $this->fake->count());
+    }
+
     #[Test]
     public function a_resend_that_takes_a_mail_from_one_dead_worker_records_the_try_and_sends(): void
     {

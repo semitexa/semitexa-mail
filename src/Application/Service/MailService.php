@@ -288,7 +288,7 @@ final class MailService implements MailServiceInterface
             MailMessageStatus::Sending->value => $this->claimAbandoned($existing)
                 // Its sender or worker died before delivering it: answered
                 // Queued for good, it was never delivered.
-                ? (MailTakeover::giveUp($existing, $this->mailRepository, $this->attemptRepository) ?? $this->takeOver($existing->with(['status' => MailMessageStatus::Pending->value]), $options, $config))
+                ? $this->takeOver($existing->with(['status' => MailMessageStatus::Pending->value]), $options, $config, $existing->getStatus() === MailMessageStatus::Sending->value)
                 : new MailDispatchResult(status: MailDispatchStatus::Queued, messageId: $id),
             MailMessageStatus::Queued->value => new MailDispatchResult(status: MailDispatchStatus::Queued, messageId: $id),
             // Deferred has a retry on the queue already, unless the queue is
@@ -340,13 +340,17 @@ final class MailService implements MailServiceInterface
      * it goes through the same pending → sending step, or a held-back
      * delivery reaching its turn right after the claim would send it too.
      */
-    private function takeOver(MailMessage $claimed, MailSendOptions $options, MailerConfig $config): MailDispatchResult
+    private function takeOver(MailMessage $claimed, MailSendOptions $options, MailerConfig $config, bool $fromDeadWorker = false): MailDispatchResult
     {
         if (isset($this->orm) && $this->orm->getTransactionManager()->isActive()) {
-            return $this->deliverOrQueue($claimed, $options, $config); // takes it after the commit
+            return $this->deliverOrQueue($claimed, $options, $config); // takes it after the commit, uncounted
         }
         if ($this->mailRepository instanceof MailRecoveryInterface && !$this->mailRepository->takeForDelivery($claimed)) {
             return new MailDispatchResult(status: MailDispatchStatus::Queued, messageId: $claimed->getId());
+        }
+        // Counted once the row is held: before, a worker could deliver it between our claim and the stop.
+        if ($fromDeadWorker && ($stop = MailTakeover::giveUp($claimed, $this->mailRepository, $this->attemptRepository)) !== null) {
+            return $stop;
         }
 
         return $this->deliverNow($claimed, $options, $config);

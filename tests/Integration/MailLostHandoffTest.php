@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace Semitexa\Mail\Tests\Integration;
 
+use Semitexa\Mail\Application\Service\MailTakeover;
 use PHPUnit\Framework\Attributes\Test;
 use PHPUnit\Framework\TestCase;
 use Semitexa\Core\Queue\QueueTransportFactoryInterface;
@@ -128,6 +129,27 @@ final class MailLostHandoffTest extends TestCase
         $attempted = $this->stored('queued', 'smtp', self::LONG_AGO, attempts: 1);
 
         self::assertFalse($this->repository->claimLostHandoff($attempted, new \DateTimeImmutable('-15 minutes')));
+    }
+
+    /**
+     * semitexa-mail#38: a send() that took a mail from a dead worker records
+     * that try (`abandoned`) and hands the row to the queue. A handoff lost
+     * after that is lost all the same: the list and both claims still take it.
+     */
+    #[Test]
+    public function a_mail_whose_only_tries_are_dead_workers_is_still_a_lost_handoff(): void
+    {
+        $cutoff = new \DateTimeImmutable('-15 minutes');
+        $deadOnly = $this->stored('queued', 'smtp', self::LONG_AGO, attempts: 2, providerStatus: MailTakeover::ABANDONED);
+        $forRecovery = $this->stored('queued', 'smtp', self::LONG_AGO, attempts: 1, providerStatus: MailTakeover::ABANDONED);
+        $tried = $this->stored('queued', 'smtp', self::LONG_AGO, attempts: 1, providerStatus: 'rejected');
+
+        $listed = array_map(static fn (MailMessage $m): string => $m->getId(), $this->repository->lostHandoffs($cutoff, 500));
+        self::assertContains($deadOnly->getId(), $listed);
+        self::assertNotContains($tried->getId(), $listed, 'a try with an outcome still keeps a row out');
+        self::assertTrue($this->repository->claimLostHandoff($deadOnly, $cutoff));
+        self::assertTrue($this->repository->claimRecoveryForSending($forRecovery, new \DateTimeImmutable('-900 seconds')));
+        self::assertFalse($this->repository->claimRecoveryForSending($tried, new \DateTimeImmutable('-900 seconds')));
     }
 
     /** created_at and updated_at are UTC: a zone mistake would move the boundary by hours. By id, so other rows cannot matter. */
@@ -376,7 +398,7 @@ final class MailLostHandoffTest extends TestCase
         ));
     }
 
-    private function stored(string $status, string $driver, ?string $untouchedSince, int $attempts = 0, ?string $touched = null): MailMessage
+    private function stored(string $status, string $driver, ?string $untouchedSince, int $attempts = 0, ?string $touched = null, ?string $providerStatus = null): MailMessage
     {
         $row = $this->repository->save(new MailMessage(
             id: '', tenantId: null, status: $status, driver: $driver, fromEmail: 'noreply@example.test', subject: 'Verify',
@@ -391,8 +413,8 @@ final class MailLostHandoffTest extends TestCase
         }
         for ($n = 1; $n <= $attempts; $n++) {
             $this->orm->getAdapter()->execute(
-                "INSERT INTO mail_attempts (id, mail_message_id, attempt_no, driver, status) VALUES (:id, :m, :n, :d, 'failed')",
-                ['id' => Uuid7::toBytes(Uuid7::generate()), 'm' => Uuid7::toBytes($row->getId()), 'n' => $n, 'd' => $driver],
+                "INSERT INTO mail_attempts (id, mail_message_id, attempt_no, driver, status, provider_status) VALUES (:id, :m, :n, :d, 'failed', :p)",
+                ['id' => Uuid7::toBytes(Uuid7::generate()), 'm' => Uuid7::toBytes($row->getId()), 'n' => $n, 'd' => $driver, 'p' => $providerStatus],
             );
         }
 
