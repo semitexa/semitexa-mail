@@ -16,6 +16,7 @@ use Semitexa\Orm\OrmManager;
 use Semitexa\Mail\Domain\Model\MailAttempt;
 use Semitexa\Mail\Domain\Model\MailMessage;
 use Semitexa\Mail\Domain\Model\SensitiveMailBodies;
+use Semitexa\Mail\Domain\Contract\MailAbandonedSendingInterface;
 use Semitexa\Mail\Domain\Contract\MailAttemptRepositoryInterface;
 use Semitexa\Mail\Domain\Contract\MailRecoveryInterface;
 use Semitexa\Mail\Domain\Contract\MailResendClaimInterface;
@@ -348,9 +349,9 @@ final class MailService implements MailServiceInterface
         if ($this->mailRepository instanceof MailRecoveryInterface && !$this->mailRepository->takeForDelivery($claimed)) {
             return new MailDispatchResult(status: MailDispatchStatus::Queued, messageId: $claimed->getId());
         }
-        // Counted once the row is held: before, a worker could deliver it between our claim and the stop.
-        if ($fromDeadWorker && ($stop = MailTakeover::giveUp($claimed, $this->mailRepository, $this->attemptRepository)) !== null) {
-            return $stop;
+        // Recorded once held; counts toward the worker's stop. No outcome is written: no token here.
+        if ($fromDeadWorker && $this->mailRepository instanceof MailAbandonedSendingInterface) {
+            MailTakeover::record($claimed, $this->attemptRepository);
         }
 
         return $this->deliverNow($claimed, $options, $config);

@@ -4,17 +4,11 @@ declare(strict_types=1);
 
 namespace Semitexa\Mail\Application\Service;
 
-use Semitexa\Mail\Domain\Contract\MailAbandonedSendingInterface;
 use Semitexa\Mail\Domain\Contract\MailAttemptRepositoryInterface;
-use Semitexa\Mail\Domain\Contract\MailOutcomeGuardInterface;
-use Semitexa\Mail\Domain\Contract\MailRepositoryInterface;
-use Semitexa\Mail\Domain\Enum\MailDispatchStatus;
 use Semitexa\Mail\Domain\Enum\MailErrorCode;
-use Semitexa\Mail\Domain\Enum\MailMessageStatus;
 use Semitexa\Mail\Domain\Enum\MailTransportStatus;
 use Semitexa\Mail\Domain\Model\MailAttempt;
 use Semitexa\Mail\Domain\Model\MailMessage;
-use Semitexa\Mail\Domain\Model\MailDispatchResult;
 
 /**
  * The try a takeover replaces. The worker that held the mail wrote no outcome
@@ -84,36 +78,5 @@ final class MailTakeover
         return $inARow >= self::GIVE_UP_AFTER
             ? "{$inARow} workers in a row took this mail and wrote no outcome (each died or stalled): it is not tried again. It may have been delivered."
             : null;
-    }
-
-    /**
-     * A same-key send() that took $held back from a dead worker, and now holds
-     * it (`sending`, taken for delivery), takes that worker's try over too:
-     * recorded and counted like the worker's own takeover. Null to go on
-     * delivering; the failure, written, to stop.
-     */
-    public static function giveUp(MailMessage $held, MailRepositoryInterface $rows, MailAttemptRepositoryInterface $attempts): ?MailDispatchResult
-    {
-        if (!$rows instanceof MailAbandonedSendingInterface) {
-            return null;
-        }
-        $stop = self::record($held, $attempts);
-        if ($stop === null) {
-            return null;
-        }
-        $code = MailErrorCode::UnknownTransportError->value;
-        $failed = $held->with(['status' => MailMessageStatus::Failed->value, 'errorCode' => $code, 'errorMessage' => $stop]);
-        try {
-            // Never over `sent`: a send() stalled past the window after taking the row, and a worker delivered it meanwhile.
-            if (!$rows instanceof MailOutcomeGuardInterface) {
-                $rows->save($failed);
-            } elseif (!$rows->saveOutcomeUnlessSent($failed)) {
-                return new MailDispatchResult(status: MailDispatchStatus::Sent, messageId: $held->getId());
-            }
-        } catch (\Throwable) {
-            return null; // Unsaved, the stop is not real: deliver as before.
-        }
-
-        return new MailDispatchResult(status: MailDispatchStatus::Failed, messageId: $held->getId(), errorCode: $code, errorMessage: $stop);
     }
 }

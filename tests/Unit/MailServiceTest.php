@@ -255,9 +255,15 @@ final class MailServiceTest extends TestCase
         self::assertSame(1, $this->fake->count());
     }
 
-    /** The worker counted its own takeovers; a same-key send() that took the row from a dead worker counted none. */
+    // verify:accept-test-change round 3 of semitexa-mail#38 cut the stop from send() (CodeRabbit 4918269721: it could land on a live worker's claim); a_resend_that_takes_a_mail_from_its_third_dead_worker_fails_it_instead_of_sending and the_stop_never_overwrites_a_delivery_made_while_the_send_was_stalled tested that stop, this test pins the record that stays
+    /**
+     * The worker counted its own takeovers; a same-key send() that took the
+     * row from a dead worker counted none. It records the try now, and writes
+     * no outcome: the stop is the worker's, which holds a token (CodeRabbit on
+     * #38: a stop written here could land on a live worker's claim).
+     */
     #[Test]
-    public function a_resend_that_takes_a_mail_from_its_third_dead_worker_fails_it_instead_of_sending(): void
+    public function a_resend_that_takes_a_mail_from_its_third_dead_worker_records_the_try_and_leaves_the_stop_to_the_worker(): void
     {
         $this->messages->save(new MailMessage(
             id: 'receipt-dead', tenantId: null, status: 'sending', driver: 'fake', fromEmail: 'noreply@example.test', subject: 'Receipt',
@@ -273,16 +279,14 @@ final class MailServiceTest extends TestCase
         $envelope = $this->envelope(subject: 'Receipt', text: 'Paid');
         $envelope->idempotencyKey = 'receipt-dead';
 
-        $result = $this->service()->send($envelope, $this->now());
-
-        self::assertSame(MailDispatchStatus::Failed, $result->status);
-        self::assertSame('unknown_transport_error', $result->errorCode);
-        self::assertSame(0, $this->fake->count(), 'not sent a fourth time');
-        self::assertCount(3, $this->attempts->saved, 'the dead try is recorded');
-        self::assertSame('failed', $this->messages->findById('receipt-dead')?->getStatus());
+        self::assertSame(MailDispatchStatus::Sent, $this->service()->send($envelope, $this->now())->status);
+        self::assertCount(4, $this->attempts->saved, 'the dead try, then the delivery');
+        self::assertSame(MailTakeover::ABANDONED, $this->attempts->saved[2]->getProviderStatus());
+        self::assertNotSame(MailTakeover::ABANDONED, $this->attempts->saved[3]->getProviderStatus());
+        self::assertSame(1, $this->fake->count());
     }
 
-    /** CodeRabbit on #38: the stop was written before the row was held, over a delivery another worker had just made. */
+    /** CodeRabbit on #38: counted before the row was held, a try was recorded by a send() that then lost the row to a worker. */
     #[Test]
     public function a_worker_that_delivers_the_claimed_mail_first_keeps_its_outcome_and_nothing_is_counted(): void
     {
@@ -308,33 +312,6 @@ final class MailServiceTest extends TestCase
         self::assertSame('sent', $this->messages->byId('receipt-raced')?->getStatus(), 'the delivery stands');
         self::assertCount(2, $this->attempts->saved, 'no dead try recorded by a send() that did not hold the row');
         self::assertSame(0, $this->fake->count());
-    }
-
-    /** CodeRabbit on #38, round 2: a send() stalled past the window after taking the row; a worker delivered it meanwhile. */
-    #[Test]
-    public function the_stop_never_overwrites_a_delivery_made_while_the_send_was_stalled(): void
-    {
-        $this->messages->save(new MailMessage(
-            id: 'receipt-stalled', tenantId: null, status: 'sending', driver: 'fake', fromEmail: 'noreply@example.test', subject: 'Receipt',
-            to: [['email' => 'ada@example.test', 'name' => 'Ada']], textBody: 'Paid', idempotencyKey: 'receipt-stalled',
-            updatedAt: new \DateTimeImmutable('-1 hour'),
-        ));
-        foreach ([1, 2] as $no) {
-            $this->attempts->save(new MailAttempt(
-                id: "s{$no}", tenantId: null, mailMessageId: 'receipt-stalled', attemptNo: $no, driver: 'fake', status: 'failed',
-                startedAt: new \DateTimeImmutable(), providerStatus: MailTakeover::ABANDONED,
-            ));
-        }
-        $messages = $this->messages;
-        $this->attempts->meanwhile = static function () use ($messages): void {
-            $messages->save(($messages->byId('receipt-stalled') ?? self::fail('not stored'))->with(['status' => 'sent']));
-        };
-        $envelope = $this->envelope(subject: 'Receipt', text: 'Paid');
-        $envelope->idempotencyKey = 'receipt-stalled';
-
-        self::assertSame(MailDispatchStatus::Sent, $this->service()->send($envelope, $this->now())->status);
-        self::assertSame('sent', $this->messages->byId('receipt-stalled')?->getStatus());
-        self::assertSame(0, $this->fake->count(), 'not sent again either');
     }
 
     #[Test]
@@ -1655,16 +1632,9 @@ final class MailServiceAttempts implements MailAttemptRepositoryInterface
     /** @var list<MailAttempt> */
     public array $saved = [];
 
-    /** Called once, on the next save: what happened elsewhere while this one was written. */
-    public ?\Closure $meanwhile = null;
-
     public function save(MailAttempt $entity): MailAttempt
     {
         $this->saved[] = $entity;
-        if ($this->meanwhile !== null) {
-            [$meanwhile, $this->meanwhile] = [$this->meanwhile, null];
-            $meanwhile();
-        }
 
         return $entity;
     }

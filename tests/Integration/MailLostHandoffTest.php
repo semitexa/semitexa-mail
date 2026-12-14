@@ -144,9 +144,13 @@ final class MailLostHandoffTest extends TestCase
         $forRecovery = $this->stored('queued', 'smtp', self::LONG_AGO, attempts: 1, providerStatus: MailTakeover::ABANDONED);
         $tried = $this->stored('queued', 'smtp', self::LONG_AGO, attempts: 1, providerStatus: 'rejected');
 
-        $listed = array_map(static fn (MailMessage $m): string => $m->getId(), $this->repository->lostHandoffs($cutoff, 500));
-        self::assertContains($deadOnly->getId(), $listed);
-        self::assertNotContains($tried->getId(), $listed, 'a try with an outcome still keeps a row out');
+        // verify:accept-test-change CodeRabbit 4918214262 on semitexa-mail#38: assertContains + assertNotContains become one assertSame on the exact collection, which checks more (the one-try row is listed too)
+        $ours = [$deadOnly->getId(), $forRecovery->getId(), $tried->getId()];
+        $listed = array_values(array_intersect(array_map(static fn (MailMessage $m): string => $m->getId(), $this->repository->lostHandoffs($cutoff, 500)), $ours));
+        $expected = [$deadOnly->getId(), $forRecovery->getId()];
+        sort($listed);
+        sort($expected);
+        self::assertSame($expected, $listed, 'one or two dead tries: listed; a try with an outcome still keeps a row out');
         self::assertTrue($this->repository->claimLostHandoff($deadOnly, $cutoff));
         self::assertTrue($this->repository->claimRecoveryForSending($forRecovery, new \DateTimeImmutable('-900 seconds')));
         self::assertFalse($this->repository->claimRecoveryForSending($tried, new \DateTimeImmutable('-900 seconds')));
