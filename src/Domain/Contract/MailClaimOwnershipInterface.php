@@ -32,7 +32,7 @@ interface MailClaimOwnershipInterface extends MailAbandonedSendingInterface
     /** As MailAbandonedSendingInterface::claimAbandonedSending() takes one: only a row still `sending`, past the window. */
     public const string AS_TAKEOVER = 'takeover';
 
-    /** As MailRecoveryClaimInterface::claimRecoveryForSending() takes one: only a mail nothing has tried. */
+    /** As MailRecoveryClaimInterface::claimRecoveryForSending() takes one: only a mail nothing has tried (a dead worker's `abandoned` record is no try). */
     public const string AS_RECOVERY = 'recovery';
 
     /**

@@ -214,6 +214,30 @@ final class MailServiceTest extends TestCase
         $orm->shutdown();
     }
 
+    /** CodeRabbit on #38 (4918214247): inside a transaction the takeover recorded no dead try, and the worker's stop came late. */
+    #[Test]
+    public function a_takeover_inside_a_transaction_records_the_dead_try_once_it_holds_the_row(): void
+    {
+        $orm = new OrmManager(config: new ConnectionConfig(driver: 'sqlite', sqliteMemory: true), connectionName: 'mail_tx_probe');
+        $service = $this->service(orm: $orm);
+        $this->messages->save(new MailMessage(
+            id: 'receipt-tx', tenantId: null, status: 'sending', driver: 'fake', fromEmail: 'noreply@example.test', subject: 'Receipt',
+            to: [['email' => 'ada@example.test', 'name' => 'Ada']], textBody: 'Paid', idempotencyKey: 'receipt-tx',
+            updatedAt: new \DateTimeImmutable('-1 hour'),
+        ));
+        $envelope = $this->envelope(subject: 'Receipt', text: 'Paid');
+        $envelope->idempotencyKey = 'receipt-tx';
+
+        $orm->getTransactionManager()->run(function () use ($service, $envelope): void {
+            self::assertSame(MailDispatchStatus::Queued, $service->send($envelope, $this->now())->status);
+            self::assertSame([], $this->attempts->saved, 'nothing before the commit');
+        });
+
+        self::assertSame(1, $this->fake->count());
+        self::assertSame(MailTakeover::ABANDONED, $this->attempts->saved[0]->getProviderStatus() ?? null);
+        $orm->shutdown();
+    }
+
     #[Test]
     public function a_rolled_back_transaction_sends_nothing(): void
     {

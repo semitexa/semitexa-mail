@@ -21,6 +21,11 @@ interface MailHandoffRecoveryInterface
      * changed before $untouchedSince, across every tenant, the longest untouched first (so a mail claimed and not published goes to the back): up to
      * $limit, at most 500. A mail with an attempt is the worker's (its retries
      * own it), and one for the `null` driver goes nowhere, so neither is here.
+     * An attempt recorded as a dead worker's try (provider_status
+     * MailTakeover::ABANDONED) is no attempt here: a send() that took the mail
+     * over records one before it hands the mail to the queue, and a publish
+     * lost after that is lost all the same. Excluding it left such a mail
+     * `queued` for good.
      * Also a mail `sending` with no attempt, last changed before
      * $untouchedSince and longer ago than the takeover window (15 minutes):
      * the worker that took it died before trying, and when its queue message
