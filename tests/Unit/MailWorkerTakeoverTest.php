@@ -14,6 +14,7 @@ use Semitexa\Mail\Application\Service\AttachmentResolver;
 use Semitexa\Mail\Application\Service\FakeMailTransport;
 use Semitexa\Mail\Application\Service\MailSweepWakeUp;
 use Semitexa\Mail\Application\Service\MailTransportRegistry;
+use Semitexa\Mail\Application\Service\MailTakeover;
 use Semitexa\Mail\Application\Service\MailWorker;
 use Semitexa\Mail\Domain\Contract\MailAbandonedSendingInterface;
 use Semitexa\Mail\Domain\Contract\MailAttemptRepositoryInterface;
@@ -46,6 +47,9 @@ final class MailWorkerTakeoverTest extends TestCase
     private FakeMailTransport $fake;
 
     private MailTakeoverMessages $messages;
+
+    /** @var list<MailAttempt> every attempt written, in order */
+    private array $attempts = [];
 
     private MailTakeoverQueueSpy $queue;
 
@@ -188,7 +192,8 @@ final class MailWorkerTakeoverTest extends TestCase
 
         self::assertSame(['m-1'], $this->sent(), 'found with no mail arriving');
         self::assertCount(2, $queue->delayed, 'and the next wake-up is on its way');
-        self::assertSame("Mail 'm-1' sent (attempt 1).\n", $this->output->fetch(), 'the wake-up itself is no unexpected message: it says nothing');
+        // Attempt 2: the takeover recorded the dead worker's try as the first.
+        self::assertSame("Mail 'm-1' sent (attempt 2).\n", $this->output->fetch(), 'the wake-up itself is no unexpected message: it says nothing');
     }
 
     /** With several workers each leaves one: read before its reader is due, it starts no sweep and nothing follows it. */
@@ -234,6 +239,49 @@ final class MailWorkerTakeoverTest extends TestCase
     }
 
     /** @return list<string> */
+    /** A mail that kills every worker taking it was taken over every 15 minutes, for good. */
+    #[Test]
+    public function a_mail_that_killed_its_last_three_workers_is_failed_not_taken_over_again(): void
+    {
+        $this->attempt('m-1', MailTakeover::ABANDONED);
+        $this->attempt('m-1', MailTakeover::ABANDONED);
+        $this->messages->store('m-1', 'sending', abandoned: true);
+
+        $this->worker()->processPayload('{"type":"other"}');
+
+        self::assertSame([], $this->sent(), 'not dispatched');
+        self::assertSame('failed', $this->messages->status('m-1'));
+        $failed = $this->messages->findById('m-1');
+        self::assertNotNull($failed);
+        self::assertSame('unknown_transport_error', $failed->getErrorCode(), 'which send() does not resend');
+        self::assertStringContainsString('3 workers in a row', (string) $failed->getErrorMessage());
+    }
+
+    /** A finished try between takeovers breaks the streak: the mail was not what killed them. */
+    #[Test]
+    public function a_finished_try_between_takeovers_starts_the_count_again(): void
+    {
+        $this->attempt('m-1', MailTakeover::ABANDONED);
+        $this->attempt('m-1', null);
+        $this->attempt('m-1', MailTakeover::ABANDONED);
+        $this->messages->store('m-1', 'sending', abandoned: true);
+
+        $this->worker()->processPayload('{"type":"other"}');
+
+        self::assertSame(['m-1'], $this->sent());
+        self::assertSame('sent', $this->messages->status('m-1'));
+    }
+
+    private function attempt(string $messageId, ?string $providerStatus): void
+    {
+        $now = new \DateTimeImmutable();
+        $this->attempts[] = new MailAttempt(
+            id: '', tenantId: null, mailMessageId: $messageId, attemptNo: count($this->attempts) + 1, driver: 'fake',
+            status: $providerStatus === null ? 'deferred' : 'failed', startedAt: $now, finishedAt: $now, providerStatus: $providerStatus,
+        );
+    }
+
+    /** @return list<string> */
     private function sent(): array
     {
         return array_map(static fn ($m): string => $m->messageId, $this->fake->getSentMessages());
@@ -266,20 +314,25 @@ final class MailWorkerTakeoverTest extends TestCase
                 return new MailerConfig(driver: 'fake', queue: 'outbox');
             }
         };
-        $attempts = new class implements MailAttemptRepositoryInterface {
+        $attempts = new class($this->attempts) implements MailAttemptRepositoryInterface {
+            /** @param list<MailAttempt> $rows */
+            public function __construct(private array &$rows)
+            {
+            }
+
             public function save(MailAttempt $entity): MailAttempt
             {
-                return $entity;
+                return $this->rows[] = $entity;
             }
 
             public function findByMessageId(string $messageId): array
             {
-                return [];
+                return array_values(array_filter($this->rows, static fn (MailAttempt $a): bool => $a->getMailMessageId() === $messageId));
             }
 
             public function countByMessageId(string $messageId): int
             {
-                return 0;
+                return count($this->findByMessageId($messageId));
             }
         };
         $worker = new MailWorker(

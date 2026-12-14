@@ -110,8 +110,7 @@ final class MailWorker
         try {
             $this->processPayloadNow($payload);
         } finally {
-            // After the message, never before it: a reset or one-time code
-            // must not wait behind the cleanup.
+            // After the message: a reset or one-time code must not wait behind the cleanup.
             $this->sweepOldMail();
             $this->sweepLostHandoffs();
         }
@@ -293,7 +292,7 @@ final class MailWorker
                 if (microtime(true) >= $until) {
                     break;
                 }
-                // A fresh retry budget (the count went with the payload; mail_attempts spans resends): extra tries, never a second send.
+                // A fresh retry budget, never a second send; MailTakeover stops a mail that killed its last workers.
                 $this->processPayloadNow((new QueuedMailMessage(messageId: $abandoned->getId(), takeoverOnly: true))->toJson());
             }
         } catch (\Throwable $e) {
@@ -326,8 +325,7 @@ final class MailWorker
             $this->log("Mail message '{$message->messageId}' already sent — skipping.", 'info');
             return;
         }
-        // The other worker ended it some other way: its own retry, or its
-        // failure, stands.
+        // The other worker ended it some other way: its retry or failure stands.
         if ($message->takeoverOnly && $mailMessage->getStatus() !== MailMessageStatus::Sending->value) {
             $this->log("Mail message '{$message->messageId}' was finished by the worker that held it ({$mailMessage->getStatus()}) — skipping.", 'info');
             return;
@@ -396,8 +394,9 @@ final class MailWorker
             $this->log("Mail message '{$message->messageId}' is sent, or another worker's, by now — skipping.", 'info');
             return;
         }
-        if ($message->takeoverOnly && $abandoned !== null) {
-            MailTakeover::record($mailMessage, $this->attemptRepository);
+        if ($message->takeoverOnly && $abandoned !== null && ($stop = MailTakeover::record($mailMessage, $this->attemptRepository)) !== null) {
+            $this->failMessage($claim, $mailMessage, MailErrorCode::UnknownTransportError->value, $stop);
+            return;
         }
 
         try {
