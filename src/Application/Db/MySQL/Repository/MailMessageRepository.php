@@ -8,6 +8,7 @@ use Semitexa\Core\Attribute\InjectAsReadonly;
 use Semitexa\Core\Attribute\SatisfiesRepositoryContract;
 use Semitexa\Mail\Application\Db\MySQL\Model\MailMessageResource;
 use Semitexa\Mail\Application\Service\MailService;
+use Semitexa\Mail\Application\Service\MailTakeover;
 use Semitexa\Mail\Domain\Model\MailMessage;
 use Semitexa\Mail\Domain\Contract\MailRepositoryInterface;
 use Semitexa\Mail\Domain\Contract\MailAbandonedSendingInterface;
@@ -189,7 +190,7 @@ class MailMessageRepository implements MailRepositoryInterface, MailRetentionInt
         $when = match ($as) {
             self::AS_TAKEOVER => "status = 'sending' AND updated_at < :abandoned",
             self::AS_RECOVERY => "(status IN ('queued', 'pending') OR (status = 'sending' AND updated_at < :abandoned))
-               AND NOT EXISTS (SELECT 1 FROM mail_attempts a WHERE a.mail_message_id = mail_messages.id)",
+               AND " . self::NEVER_TRIED,
             default => "status <> 'sent' AND (status <> 'sending' OR updated_at < :abandoned)",
         };
 
@@ -267,7 +268,16 @@ class MailMessageRepository implements MailRepositoryInterface, MailRetentionInt
     private const LOST_HANDOFF = "(status IN ('queued', 'pending') OR (status = 'sending' AND updated_at < :abandoned))
         AND driver <> 'null'
         AND created_at < :untouched_created AND updated_at < :untouched_updated
-        AND NOT EXISTS (SELECT 1 FROM mail_attempts a WHERE a.mail_message_id = mail_messages.id)";
+        AND " . self::NEVER_TRIED;
+
+    /**
+     * No try that got as far as an outcome. An `abandoned` record is a dead
+     * worker's try, written by the send() that took the row over: its handoff
+     * to the queue, lost, is as lost as one never tried, and the takeover
+     * already chose to send again (semitexa-mail#38).
+     */
+    private const NEVER_TRIED = "NOT EXISTS (SELECT 1 FROM mail_attempts a WHERE a.mail_message_id = mail_messages.id
+        AND (a.provider_status IS NULL OR a.provider_status <> '" . MailTakeover::ABANDONED . "'))";
 
     public function lostHandoffs(\DateTimeImmutable $untouchedSince, int $limit): array
     {
