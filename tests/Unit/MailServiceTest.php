@@ -310,6 +310,33 @@ final class MailServiceTest extends TestCase
         self::assertSame(0, $this->fake->count());
     }
 
+    /** CodeRabbit on #38, round 2: a send() stalled past the window after taking the row; a worker delivered it meanwhile. */
+    #[Test]
+    public function the_stop_never_overwrites_a_delivery_made_while_the_send_was_stalled(): void
+    {
+        $this->messages->save(new MailMessage(
+            id: 'receipt-stalled', tenantId: null, status: 'sending', driver: 'fake', fromEmail: 'noreply@example.test', subject: 'Receipt',
+            to: [['email' => 'ada@example.test', 'name' => 'Ada']], textBody: 'Paid', idempotencyKey: 'receipt-stalled',
+            updatedAt: new \DateTimeImmutable('-1 hour'),
+        ));
+        foreach ([1, 2] as $no) {
+            $this->attempts->save(new MailAttempt(
+                id: "s{$no}", tenantId: null, mailMessageId: 'receipt-stalled', attemptNo: $no, driver: 'fake', status: 'failed',
+                startedAt: new \DateTimeImmutable(), providerStatus: MailTakeover::ABANDONED,
+            ));
+        }
+        $messages = $this->messages;
+        $this->attempts->meanwhile = static function () use ($messages): void {
+            $messages->save(($messages->byId('receipt-stalled') ?? self::fail('not stored'))->with(['status' => 'sent']));
+        };
+        $envelope = $this->envelope(subject: 'Receipt', text: 'Paid');
+        $envelope->idempotencyKey = 'receipt-stalled';
+
+        self::assertSame(MailDispatchStatus::Sent, $this->service()->send($envelope, $this->now())->status);
+        self::assertSame('sent', $this->messages->byId('receipt-stalled')?->getStatus());
+        self::assertSame(0, $this->fake->count(), 'not sent again either');
+    }
+
     #[Test]
     public function a_resend_that_takes_a_mail_from_one_dead_worker_records_the_try_and_sends(): void
     {
@@ -1628,9 +1655,16 @@ final class MailServiceAttempts implements MailAttemptRepositoryInterface
     /** @var list<MailAttempt> */
     public array $saved = [];
 
+    /** Called once, on the next save: what happened elsewhere while this one was written. */
+    public ?\Closure $meanwhile = null;
+
     public function save(MailAttempt $entity): MailAttempt
     {
         $this->saved[] = $entity;
+        if ($this->meanwhile !== null) {
+            [$meanwhile, $this->meanwhile] = [$this->meanwhile, null];
+            $meanwhile();
+        }
 
         return $entity;
     }

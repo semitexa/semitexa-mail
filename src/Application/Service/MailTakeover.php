@@ -6,6 +6,7 @@ namespace Semitexa\Mail\Application\Service;
 
 use Semitexa\Mail\Domain\Contract\MailAbandonedSendingInterface;
 use Semitexa\Mail\Domain\Contract\MailAttemptRepositoryInterface;
+use Semitexa\Mail\Domain\Contract\MailOutcomeGuardInterface;
 use Semitexa\Mail\Domain\Contract\MailRepositoryInterface;
 use Semitexa\Mail\Domain\Enum\MailDispatchStatus;
 use Semitexa\Mail\Domain\Enum\MailErrorCode;
@@ -101,8 +102,14 @@ final class MailTakeover
             return null;
         }
         $code = MailErrorCode::UnknownTransportError->value;
+        $failed = $held->with(['status' => MailMessageStatus::Failed->value, 'errorCode' => $code, 'errorMessage' => $stop]);
         try {
-            $rows->save($held->with(['status' => MailMessageStatus::Failed->value, 'errorCode' => $code, 'errorMessage' => $stop]));
+            // Never over `sent`: a send() stalled past the window after taking the row, and a worker delivered it meanwhile.
+            if (!$rows instanceof MailOutcomeGuardInterface) {
+                $rows->save($failed);
+            } elseif (!$rows->saveOutcomeUnlessSent($failed)) {
+                return new MailDispatchResult(status: MailDispatchStatus::Sent, messageId: $held->getId());
+            }
         } catch (\Throwable) {
             return null; // Unsaved, the stop is not real: deliver as before.
         }
