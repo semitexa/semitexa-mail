@@ -16,7 +16,6 @@ use Semitexa\Orm\OrmManager;
 use Semitexa\Mail\Domain\Model\MailAttempt;
 use Semitexa\Mail\Domain\Model\MailMessage;
 use Semitexa\Mail\Domain\Model\SensitiveMailBodies;
-use Semitexa\Mail\Domain\Contract\MailAbandonedSendingInterface;
 use Semitexa\Mail\Domain\Contract\MailAttemptRepositoryInterface;
 use Semitexa\Mail\Domain\Contract\MailRecoveryInterface;
 use Semitexa\Mail\Domain\Contract\MailResendClaimInterface;
@@ -344,14 +343,13 @@ final class MailService implements MailServiceInterface
     private function takeOver(MailMessage $claimed, MailSendOptions $options, MailerConfig $config, bool $fromDeadWorker = false): MailDispatchResult
     {
         if (isset($this->orm) && $this->orm->getTransactionManager()->isActive()) {
-            return $this->deliverOrQueue($claimed, $options, $config); // takes it after the commit, uncounted
+            return $this->deliverOrQueue($claimed, $options, $config, $fromDeadWorker); // takes it after the commit
         }
         if ($this->mailRepository instanceof MailRecoveryInterface && !$this->mailRepository->takeForDelivery($claimed)) {
             return new MailDispatchResult(status: MailDispatchStatus::Queued, messageId: $claimed->getId());
         }
-        // Recorded once held; counts toward the worker's stop. No outcome is written: no token here.
-        if ($fromDeadWorker && $this->mailRepository instanceof MailAbandonedSendingInterface) {
-            MailTakeover::record($claimed, $this->attemptRepository);
+        if ($fromDeadWorker) {
+            MailTakeover::recordTakenBySend($claimed, $this->mailRepository, $this->attemptRepository);
         }
 
         return $this->deliverNow($claimed, $options, $config);
@@ -364,7 +362,7 @@ final class MailService implements MailServiceInterface
      * runWithRetry() replaying the unit mailed them twice: the rollback had
      * taken the idempotency key with it.
      */
-    private function deliverOrQueue(MailMessage $mailMessage, MailSendOptions $options, MailerConfig $config): MailDispatchResult
+    private function deliverOrQueue(MailMessage $mailMessage, MailSendOptions $options, MailerConfig $config, bool $fromDeadWorker = false): MailDispatchResult
     {
         $transaction = isset($this->orm) ? $this->orm->getTransactionManager() : null;
         if ($transaction !== null && $transaction->isActive()) {
@@ -374,13 +372,13 @@ final class MailService implements MailServiceInterface
             if ($mailMessage->getStatus() !== MailMessageStatus::Pending->value) {
                 $mailMessage = $this->mailRepository->save($mailMessage->with(['status' => MailMessageStatus::Pending->value]));
             }
-            $transaction->afterCommit(function () use ($mailMessage, $options, $config): void {
-                // A long transaction's mails wait in `pending` with the time
-                // they were stored: one older than ABANDONED_AFTER_SECONDS by
-                // the time its turn comes may have been taken over by a
-                // resend, which delivered it.
+            $transaction->afterCommit(function () use ($mailMessage, $options, $config, $fromDeadWorker): void {
+                // Waiting `pending` past ABANDONED_AFTER_SECONDS, a mail may have been taken over by a resend, which delivered it.
                 if ($this->mailRepository instanceof MailRecoveryInterface && !$this->mailRepository->takeForDelivery($mailMessage)) {
                     return;
+                }
+                if ($fromDeadWorker) {
+                    MailTakeover::recordTakenBySend($mailMessage, $this->mailRepository, $this->attemptRepository);
                 }
                 // The caller was told Queued: a failure now is in the row, and here.
                 $result = $this->deliverNow($mailMessage, $options, $config);

@@ -10,6 +10,7 @@ use PHPUnit\Framework\TestCase;
 use Semitexa\Core\Queue\QueueTransportFactoryInterface;
 use Semitexa\Core\Queue\QueueTransportInterface;
 use Semitexa\Core\Queue\QueueTransportRegistry;
+use Semitexa\Mail\Application\Db\MySQL\Repository\MailAttemptRepository;
 use Semitexa\Mail\Application\Db\MySQL\Repository\MailMessageRepository;
 use Semitexa\Mail\Application\Service\AttachmentResolver;
 use Semitexa\Mail\Application\Service\MailWorker;
@@ -154,6 +155,49 @@ final class MailLostHandoffTest extends TestCase
         self::assertTrue($this->repository->claimLostHandoff($deadOnly, $cutoff));
         self::assertTrue($this->repository->claimRecoveryForSending($forRecovery, new \DateTimeImmutable('-900 seconds')));
         self::assertFalse($this->repository->claimRecoveryForSending($tried, new \DateTimeImmutable('-900 seconds')));
+    }
+
+    /** A dead worker's record beside a try that ended: the ended try still keeps the row out. */
+    #[Test]
+    public function a_mail_with_a_dead_try_and_a_finished_one_is_not_a_lost_handoff(): void
+    {
+        $mixed = $this->stored('queued', 'smtp', self::LONG_AGO, attempts: 1, providerStatus: MailTakeover::ABANDONED);
+        $this->orm->getAdapter()->execute(
+            "INSERT INTO mail_attempts (id, mail_message_id, attempt_no, driver, status) VALUES (:id, :m, 2, 'smtp', 'failed')",
+            ['id' => Uuid7::toBytes(Uuid7::generate()), 'm' => Uuid7::toBytes($mixed->getId())],
+        );
+        $control = $this->stored('queued', 'smtp', self::LONG_AGO);
+        $cutoff = new \DateTimeImmutable('-15 minutes');
+
+        $listed = array_map(static fn (MailMessage $m): string => $m->getId(), $this->repository->lostHandoffs($cutoff, 500));
+        self::assertContains($control->getId(), $listed, 'the sweep lists lost mails here');
+        self::assertNotContains($mixed->getId(), $listed);
+        self::assertFalse($this->repository->claimLostHandoff($mixed, $cutoff));
+        self::assertFalse($this->repository->claimRecoveryForSending($mixed, new \DateTimeImmutable('-900 seconds')));
+    }
+
+    /**
+     * The path the rule is for, on the real tables: a send() takes a dead
+     * worker's row (claimAbandoned, takeForDelivery), records the try,
+     * writes it `queued` and dies before the publish. The sweep finds it.
+     */
+    #[Test]
+    public function a_send_takeover_whose_publish_was_lost_is_found_by_the_sweep(): void
+    {
+        $row = $this->stored('sending', 'smtp', self::LONG_AGO);
+        self::assertTrue($this->repository->claimAbandoned($row, new \DateTimeImmutable('-900 seconds')));
+        self::assertTrue($this->repository->takeForDelivery($row));
+        MailTakeover::record($row, new MailAttemptRepository());
+        $this->repository->save(($this->repository->findById($row->getId()) ?? self::fail('gone'))->with(['status' => 'queued']));
+        $this->orm->getAdapter()->execute(
+            'UPDATE mail_messages SET updated_at = :u WHERE id = :id',
+            ['u' => self::LONG_AGO, 'id' => Uuid7::toBytes($row->getId())],
+        );
+        $cutoff = new \DateTimeImmutable('-15 minutes');
+
+        self::assertSame(1, (new MailAttemptRepository())->countByMessageId($row->getId()), 'the dead try is on record');
+        self::assertContains($row->getId(), array_map(static fn (MailMessage $m): string => $m->getId(), $this->repository->lostHandoffs($cutoff, 500)));
+        self::assertTrue($this->repository->claimLostHandoff($row, $cutoff));
     }
 
     /** created_at and updated_at are UTC: a zone mistake would move the boundary by hours. By id, so other rows cannot matter. */

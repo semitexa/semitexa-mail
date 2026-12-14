@@ -17,7 +17,8 @@ use Semitexa\Mail\Domain\Model\MailMessage;
 interface MailRecoveryClaimInterface
 {
     /**
-     * Mark $message `sending`, in one write, only while it has no attempt and
+     * Mark $message `sending`, in one write, only while it has no attempt (a
+     * dead worker's `abandoned` record does not count, as in lostHandoffs()) and
      * is `queued` or `pending`, or `sending` and last changed before
      * $abandonedBefore (the worker that took it is presumed dead). True for
      * exactly one of two concurrent callers; false once a worker holds it or

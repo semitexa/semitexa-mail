@@ -4,7 +4,9 @@ declare(strict_types=1);
 
 namespace Semitexa\Mail\Application\Service;
 
+use Semitexa\Mail\Domain\Contract\MailAbandonedSendingInterface;
 use Semitexa\Mail\Domain\Contract\MailAttemptRepositoryInterface;
+use Semitexa\Mail\Domain\Contract\MailRepositoryInterface;
 use Semitexa\Mail\Domain\Enum\MailErrorCode;
 use Semitexa\Mail\Domain\Enum\MailTransportStatus;
 use Semitexa\Mail\Domain\Model\MailAttempt;
@@ -78,5 +80,18 @@ final class MailTakeover
         return $inARow >= self::GIVE_UP_AFTER
             ? "{$inARow} workers in a row took this mail and wrote no outcome (each died or stalled): it is not tried again. It may have been delivered."
             : null;
+    }
+
+    /**
+     * A same-key send() that took $held from a dead worker, and holds it now
+     * (taken for delivery), records that worker's try: it counts toward the
+     * worker's stop. send() writes no outcome on it; it holds no token a live
+     * worker's claim could be checked against (semitexa-mail#38).
+     */
+    public static function recordTakenBySend(MailMessage $held, MailRepositoryInterface $rows, MailAttemptRepositoryInterface $attempts): void
+    {
+        if ($rows instanceof MailAbandonedSendingInterface) {
+            self::record($held, $attempts);
+        }
     }
 }
