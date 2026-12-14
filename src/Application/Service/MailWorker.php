@@ -96,8 +96,7 @@ final class MailWorker
 
         $this->log("Mail worker started (transport={$this->currentTransport}, queue={$this->currentQueue})");
 
-        // Before the first message: a worker back after an outage publishes
-        // what was lost while it was away, not only after the next mail.
+        // Before the first message: a worker back after an outage publishes what was lost meanwhile.
         $this->sweepLostHandoffs();
 
         $transport->consume($this->currentQueue, function (string $payload): void {
@@ -110,8 +109,7 @@ final class MailWorker
         try {
             $this->processPayloadNow($payload);
         } finally {
-            // After the message, never before it: a reset or one-time code
-            // must not wait behind the cleanup.
+            // After the message: a reset or one-time code must not wait behind the cleanup.
             $this->sweepOldMail();
             $this->sweepLostHandoffs();
         }
@@ -270,11 +268,11 @@ final class MailWorker
                     break;
                 }
                 try {
-                    // The claim first: a mail whose mailer cannot be resolved
-                    // is touched too, and waits a window. Left unclaimed it
-                    // stayed at the head of the oldest-first list, and a
-                    // hundred of them stopped the sweep for good.
-                    if (!$this->handoffRecovery->claimLostHandoff($lost, $cutoff)) {
+                    // The claim first: a mail whose mailer cannot be resolved is touched too, and waits
+                    // a window; left unclaimed, a hundred of them stopped the oldest-first sweep for good.
+                    // A `sending` one a worker died on is the takeover's below, which MailTakeover counts.
+                    $dead = $lost->getStatus() === MailMessageStatus::Sending->value && $this->abandoned() !== null;
+                    if ($dead || !$this->handoffRecovery->claimLostHandoff($lost, $cutoff)) {
                         continue;
                     }
                     $queue = $this->configResolver->resolve($lost->getTenantId(), $lost->getMailerKey())->queue;
@@ -293,7 +291,7 @@ final class MailWorker
                 if (microtime(true) >= $until) {
                     break;
                 }
-                // A fresh retry budget (the count went with the payload; mail_attempts spans resends): extra tries, never a second send.
+                // A fresh retry budget, never a second send; MailTakeover stops a mail that killed its last workers.
                 $this->processPayloadNow((new QueuedMailMessage(messageId: $abandoned->getId(), takeoverOnly: true))->toJson());
             }
         } catch (\Throwable $e) {
@@ -326,8 +324,7 @@ final class MailWorker
             $this->log("Mail message '{$message->messageId}' already sent — skipping.", 'info');
             return;
         }
-        // The other worker ended it some other way: its own retry, or its
-        // failure, stands.
+        // The other worker ended it some other way: its retry or failure stands.
         if ($message->takeoverOnly && $mailMessage->getStatus() !== MailMessageStatus::Sending->value) {
             $this->log("Mail message '{$message->messageId}' was finished by the worker that held it ({$mailMessage->getStatus()}) — skipping.", 'info');
             return;
@@ -343,6 +340,7 @@ final class MailWorker
         // or is sending it now: a redelivery while the first worker was still
         // on it delivered the mail twice. A `sending` row untouched for
         // ABANDONED_AFTER_SECONDS is a worker that died, and is taken over.
+        $wasSending = $mailMessage->getStatus() === MailMessageStatus::Sending->value;
         $mailMessage = $mailMessage->with([
             'status' => MailMessageStatus::Sending->value,
             'lastAttemptAt' => new \DateTimeImmutable(),
@@ -396,8 +394,10 @@ final class MailWorker
             $this->log("Mail message '{$message->messageId}' is sent, or another worker's, by now — skipping.", 'info');
             return;
         }
-        if ($message->takeoverOnly && $abandoned !== null) {
-            MailTakeover::record($mailMessage, $this->attemptRepository);
+        // Any copy that took a `sending` row took a dead worker's try (a live one's row cannot be claimed): counted.
+        if ($wasSending && $abandoned !== null && ($stop = MailTakeover::record($mailMessage, $this->attemptRepository)) !== null) {
+            $this->failMessage($claim, $mailMessage, MailErrorCode::UnknownTransportError->value, $stop);
+            return;
         }
 
         try {

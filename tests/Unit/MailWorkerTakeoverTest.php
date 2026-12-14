@@ -14,11 +14,13 @@ use Semitexa\Mail\Application\Service\AttachmentResolver;
 use Semitexa\Mail\Application\Service\FakeMailTransport;
 use Semitexa\Mail\Application\Service\MailSweepWakeUp;
 use Semitexa\Mail\Application\Service\MailTransportRegistry;
+use Semitexa\Mail\Application\Service\MailTakeover;
 use Semitexa\Mail\Application\Service\MailWorker;
 use Semitexa\Mail\Domain\Contract\MailAbandonedSendingInterface;
 use Semitexa\Mail\Domain\Contract\MailAttemptRepositoryInterface;
 use Semitexa\Mail\Domain\Contract\MailerConfigResolverInterface;
 use Semitexa\Mail\Domain\Contract\MailRepositoryInterface;
+use Semitexa\Mail\Domain\Contract\MailRecoveryClaimInterface;
 use Semitexa\Mail\Domain\Contract\MailSendingClaimInterface;
 use Semitexa\Mail\Domain\Model\MailAttempt;
 use Semitexa\Mail\Domain\Model\MailerConfig;
@@ -46,6 +48,9 @@ final class MailWorkerTakeoverTest extends TestCase
     private FakeMailTransport $fake;
 
     private MailTakeoverMessages $messages;
+
+    /** @var list<MailAttempt> every attempt written, in order */
+    private array $attempts = [];
 
     private MailTakeoverQueueSpy $queue;
 
@@ -188,7 +193,8 @@ final class MailWorkerTakeoverTest extends TestCase
 
         self::assertSame(['m-1'], $this->sent(), 'found with no mail arriving');
         self::assertCount(2, $queue->delayed, 'and the next wake-up is on its way');
-        self::assertSame("Mail 'm-1' sent (attempt 1).\n", $this->output->fetch(), 'the wake-up itself is no unexpected message: it says nothing');
+        // Attempt 2: the takeover recorded the dead worker's try as the first.
+        self::assertSame("Mail 'm-1' sent (attempt 2).\n", $this->output->fetch(), 'the wake-up itself is no unexpected message: it says nothing');
     }
 
     /** With several workers each leaves one: read before its reader is due, it starts no sweep and nothing follows it. */
@@ -234,6 +240,98 @@ final class MailWorkerTakeoverTest extends TestCase
     }
 
     /** @return list<string> */
+    /** A mail that kills every worker taking it was taken over every 15 minutes, for good. */
+    #[Test]
+    public function a_mail_that_killed_its_last_three_workers_is_failed_not_taken_over_again(): void
+    {
+        $this->attempt('m-1', MailTakeover::ABANDONED);
+        $this->attempt('m-1', MailTakeover::ABANDONED);
+        $this->messages->store('m-1', 'sending', abandoned: true);
+
+        $this->worker()->processPayload('{"type":"other"}');
+
+        self::assertSame([], $this->sent(), 'not dispatched');
+        self::assertSame('failed', $this->messages->status('m-1'));
+        $failed = $this->messages->findById('m-1');
+        self::assertNotNull($failed);
+        self::assertSame('unknown_transport_error', $failed->getErrorCode(), 'which send() does not resend');
+        self::assertStringContainsString('3 workers in a row', (string) $failed->getErrorMessage());
+    }
+
+    /** A finished try between takeovers breaks the streak: the mail was not what killed them. */
+    #[Test]
+    public function a_finished_try_between_takeovers_starts_the_count_again(): void
+    {
+        $this->attempt('m-1', MailTakeover::ABANDONED);
+        $this->attempt('m-1', null);
+        $this->attempt('m-1', MailTakeover::ABANDONED);
+        $this->messages->store('m-1', 'sending', abandoned: true);
+
+        $this->worker()->processPayload('{"type":"other"}');
+
+        self::assertSame(['m-1'], $this->sent());
+        self::assertSame('sent', $this->messages->status('m-1'));
+    }
+
+    /**
+     * The first death of a mail with no attempt yet: the lost-handoff sweep, which runs first, recovered it as an
+     * unattempted mail, so no takeover recorded it and the limit never counted it. Recording it there instead left
+     * a `queued` row with history that no recovery claim or sweep takes. It is the takeover's now.
+     */
+    #[Test]
+    public function a_sending_mail_with_no_attempt_is_left_to_the_takeover_which_counts_it(): void
+    {
+        $this->messages->unattempted = true;
+        $this->messages->store('m-1', 'sending', abandoned: true);
+        $this->messages->store('m-2', 'queued', abandoned: true);
+
+        $this->worker()->processPayload('{"type":"other"}');
+
+        self::assertSame(['m-1'], $this->sent(), 'taken over and sent');
+        self::assertSame(1, $this->messages->takeoverClaims);
+        self::assertSame(['m-1' => 'sent', 'm-2' => 'queued'], [...$this->messages->statuses()]);
+        self::assertSame([['m-1', MailTakeover::ABANDONED], ['m-1', null]], array_map(static fn (MailAttempt $a): array => [$a->getMailMessageId(), $a->getProviderStatus()], $this->attempts), 'the dead try counted, then the one that finished');
+        self::assertCount(1, $this->queue->published, 'the unattempted queued one is recovered as before');
+        self::assertStringContainsString('"recoveryOnly":true', $this->queue->published[0][1] ?? '');
+    }
+
+    /** An ordinary copy that wins the claim on an abandoned row takes a dead worker's try too: it counts toward the limit. */
+    #[Test]
+    public function an_ordinary_copy_that_takes_an_abandoned_row_counts_the_dead_try(): void
+    {
+        $this->attempt('m-1', MailTakeover::ABANDONED);
+        $this->attempt('m-1', MailTakeover::ABANDONED);
+        $this->messages->store('m-1', 'sending', abandoned: true);
+
+        $this->worker(sweeping: false)->processPayload((new QueuedMailMessage(messageId: 'm-1'))->toJson());
+
+        self::assertSame([], $this->sent(), 'the third death in a row: not dispatched');
+        self::assertSame('failed', $this->messages->status('m-1'));
+        self::assertSame(1, $this->messages->sendingClaims, 'through the ordinary claim');
+    }
+
+    /** A queued row taken by an ordinary copy is no takeover: nothing recorded. */
+    #[Test]
+    public function an_ordinary_copy_of_a_queued_row_records_no_dead_try(): void
+    {
+        $this->messages->store('m-1', 'queued');
+
+        $this->worker(sweeping: false)->processPayload((new QueuedMailMessage(messageId: 'm-1'))->toJson());
+
+        self::assertSame(['m-1'], $this->sent());
+        self::assertSame([null], array_map(static fn (MailAttempt $a): ?string => $a->getProviderStatus(), $this->attempts), 'only the finished try');
+    }
+
+    private function attempt(string $messageId, ?string $providerStatus): void
+    {
+        $now = new \DateTimeImmutable();
+        $this->attempts[] = new MailAttempt(
+            id: '', tenantId: null, mailMessageId: $messageId, attemptNo: count($this->attempts) + 1, driver: 'fake',
+            status: $providerStatus === null ? 'deferred' : 'failed', startedAt: $now, finishedAt: $now, providerStatus: $providerStatus,
+        );
+    }
+
+    /** @return list<string> */
     private function sent(): array
     {
         return array_map(static fn ($m): string => $m->messageId, $this->fake->getSentMessages());
@@ -266,20 +364,25 @@ final class MailWorkerTakeoverTest extends TestCase
                 return new MailerConfig(driver: 'fake', queue: 'outbox');
             }
         };
-        $attempts = new class implements MailAttemptRepositoryInterface {
+        $attempts = new class($this->attempts) implements MailAttemptRepositoryInterface {
+            /** @param list<MailAttempt> $rows */
+            public function __construct(private array &$rows)
+            {
+            }
+
             public function save(MailAttempt $entity): MailAttempt
             {
-                return $entity;
+                return $this->rows[] = $entity;
             }
 
             public function findByMessageId(string $messageId): array
             {
-                return [];
+                return array_values(array_filter($this->rows, static fn (MailAttempt $a): bool => $a->getMailMessageId() === $messageId));
             }
 
             public function countByMessageId(string $messageId): int
             {
-                return 0;
+                return count($this->findByMessageId($messageId));
             }
         };
         $worker = new MailWorker(
@@ -300,8 +403,11 @@ final class MailWorkerTakeoverTest extends TestCase
 }
 
 /** The mail rows, with the conditional writes of the repository: a `sending` row is a live worker's unless marked abandoned. */
-final class MailTakeoverMessages implements MailRepositoryInterface, MailSendingClaimInterface, MailAbandonedSendingInterface
+final class MailTakeoverMessages implements MailRepositoryInterface, MailSendingClaimInterface, MailAbandonedSendingInterface, MailRecoveryClaimInterface
 {
+    /** The abandoned rows have no attempt yet, so the lost-handoff sweep finds them first. */
+    public bool $unattempted = false;
+
     /** Called once, just before the next claim of either kind: what another worker did since the row was read. */
     public ?\Closure $beforeClaim = null;
 
@@ -395,10 +501,21 @@ final class MailTakeoverMessages implements MailRepositoryInterface, MailSending
 
     public function lostHandoffs(\DateTimeImmutable $untouchedSince, int $limit): array
     {
-        return [];
+        return $this->unattempted ? array_values(array_intersect_key($this->byId, $this->abandoned)) : [];
     }
 
     public function claimLostHandoff(MailMessage $message, \DateTimeImmutable $untouchedSince): bool
+    {
+        $id = $message->getId();
+        if (!$this->unattempted || !isset($this->abandoned[$id])) {
+            return false;
+        }
+        $this->store($id, 'queued');
+
+        return true;
+    }
+
+    public function claimRecoveryForSending(MailMessage $message, \DateTimeImmutable $abandonedBefore): bool
     {
         return false;
     }
