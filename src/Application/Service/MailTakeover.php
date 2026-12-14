@@ -20,7 +20,11 @@ use Semitexa\Mail\Domain\Model\MailMessage;
  * every worker that took it, and is failed rather than taken over forever.
  * A resend of it starts a new streak once one try finishes; one that dies
  * again before any try finishes continues the old streak, and a takeover
- * that ended in a config error wrote no attempt to break it.
+ * that ended in a config error wrote no attempt to break it. A finished try
+ * whose attempt row could not be saved (its outcome is written first, so a
+ * database error after it leaves no double send) breaks no streak either.
+ * The lost-handoff sweep records a `sending` row it recovers too: the first
+ * death of a mail with no attempt yet is recovered there, not taken over.
  */
 final class MailTakeover
 {

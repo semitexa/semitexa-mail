@@ -96,8 +96,7 @@ final class MailWorker
 
         $this->log("Mail worker started (transport={$this->currentTransport}, queue={$this->currentQueue})");
 
-        // Before the first message: a worker back after an outage publishes
-        // what was lost while it was away, not only after the next mail.
+        // Before the first message: a worker back after an outage publishes what was lost meanwhile.
         $this->sweepLostHandoffs();
 
         $transport->consume($this->currentQueue, function (string $payload): void {
@@ -269,12 +268,14 @@ final class MailWorker
                     break;
                 }
                 try {
-                    // The claim first: a mail whose mailer cannot be resolved
-                    // is touched too, and waits a window. Left unclaimed it
-                    // stayed at the head of the oldest-first list, and a
-                    // hundred of them stopped the sweep for good.
+                    // The claim first: a mail whose mailer cannot be resolved is touched too, and waits
+                    // a window; left unclaimed, a hundred of them stopped the oldest-first sweep for good.
                     if (!$this->handoffRecovery->claimLostHandoff($lost, $cutoff)) {
                         continue;
+                    }
+                    if ($lost->getStatus() === MailMessageStatus::Sending->value) {
+                        // A worker died on it: recorded, so its next death is a takeover MailTakeover counts.
+                        MailTakeover::record($lost, $this->attemptRepository);
                     }
                     $queue = $this->configResolver->resolve($lost->getTenantId(), $lost->getMailerKey())->queue;
                     MailService::publishHandoff($lost->getId(), $queue, recoveryOnly: true);

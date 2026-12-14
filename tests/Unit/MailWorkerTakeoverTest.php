@@ -20,6 +20,7 @@ use Semitexa\Mail\Domain\Contract\MailAbandonedSendingInterface;
 use Semitexa\Mail\Domain\Contract\MailAttemptRepositoryInterface;
 use Semitexa\Mail\Domain\Contract\MailerConfigResolverInterface;
 use Semitexa\Mail\Domain\Contract\MailRepositoryInterface;
+use Semitexa\Mail\Domain\Contract\MailRecoveryClaimInterface;
 use Semitexa\Mail\Domain\Contract\MailSendingClaimInterface;
 use Semitexa\Mail\Domain\Model\MailAttempt;
 use Semitexa\Mail\Domain\Model\MailerConfig;
@@ -272,6 +273,20 @@ final class MailWorkerTakeoverTest extends TestCase
         self::assertSame('sent', $this->messages->status('m-1'));
     }
 
+    /** The first death of a mail with no attempt is recovered by the lost-handoff sweep, which took no takeover's record: the limit never counted it. */
+    #[Test]
+    public function a_sending_mail_the_lost_handoff_sweep_recovers_is_recorded_as_a_dead_try(): void
+    {
+        $this->messages->unattempted = true;
+        $this->messages->store('m-1', 'sending', abandoned: true);
+        $this->messages->store('m-2', 'queued', abandoned: true);
+
+        $this->worker()->processPayload('{"type":"other"}');
+
+        self::assertSame(['m-1' => 'queued', 'm-2' => 'queued'], [...$this->messages->statuses()], 'both handed over again');
+        self::assertSame([['m-1', MailTakeover::ABANDONED]], array_map(static fn (MailAttempt $a): array => [$a->getMailMessageId(), $a->getProviderStatus()], $this->attempts), 'only the one a worker died on');
+    }
+
     private function attempt(string $messageId, ?string $providerStatus): void
     {
         $now = new \DateTimeImmutable();
@@ -353,8 +368,11 @@ final class MailWorkerTakeoverTest extends TestCase
 }
 
 /** The mail rows, with the conditional writes of the repository: a `sending` row is a live worker's unless marked abandoned. */
-final class MailTakeoverMessages implements MailRepositoryInterface, MailSendingClaimInterface, MailAbandonedSendingInterface
+final class MailTakeoverMessages implements MailRepositoryInterface, MailSendingClaimInterface, MailAbandonedSendingInterface, MailRecoveryClaimInterface
 {
+    /** The abandoned rows have no attempt yet, so the lost-handoff sweep finds them first. */
+    public bool $unattempted = false;
+
     /** Called once, just before the next claim of either kind: what another worker did since the row was read. */
     public ?\Closure $beforeClaim = null;
 
@@ -448,10 +466,21 @@ final class MailTakeoverMessages implements MailRepositoryInterface, MailSending
 
     public function lostHandoffs(\DateTimeImmutable $untouchedSince, int $limit): array
     {
-        return [];
+        return $this->unattempted ? array_values(array_intersect_key($this->byId, $this->abandoned)) : [];
     }
 
     public function claimLostHandoff(MailMessage $message, \DateTimeImmutable $untouchedSince): bool
+    {
+        $id = $message->getId();
+        if (!$this->unattempted || !isset($this->abandoned[$id])) {
+            return false;
+        }
+        $this->store($id, 'queued');
+
+        return true;
+    }
+
+    public function claimRecoveryForSending(MailMessage $message, \DateTimeImmutable $abandonedBefore): bool
     {
         return false;
     }
