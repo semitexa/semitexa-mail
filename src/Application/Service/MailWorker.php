@@ -270,12 +270,10 @@ final class MailWorker
                 try {
                     // The claim first: a mail whose mailer cannot be resolved is touched too, and waits
                     // a window; left unclaimed, a hundred of them stopped the oldest-first sweep for good.
-                    if (!$this->handoffRecovery->claimLostHandoff($lost, $cutoff)) {
+                    // A `sending` one a worker died on is the takeover's below, which MailTakeover counts.
+                    $dead = $lost->getStatus() === MailMessageStatus::Sending->value && $this->abandoned() !== null;
+                    if ($dead || !$this->handoffRecovery->claimLostHandoff($lost, $cutoff)) {
                         continue;
-                    }
-                    if ($lost->getStatus() === MailMessageStatus::Sending->value) {
-                        // A worker died on it: recorded, so its next death is a takeover MailTakeover counts.
-                        MailTakeover::record($lost, $this->attemptRepository);
                     }
                     $queue = $this->configResolver->resolve($lost->getTenantId(), $lost->getMailerKey())->queue;
                     MailService::publishHandoff($lost->getId(), $queue, recoveryOnly: true);

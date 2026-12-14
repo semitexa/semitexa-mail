@@ -273,9 +273,13 @@ final class MailWorkerTakeoverTest extends TestCase
         self::assertSame('sent', $this->messages->status('m-1'));
     }
 
-    /** The first death of a mail with no attempt is recovered by the lost-handoff sweep, which took no takeover's record: the limit never counted it. */
+    /**
+     * The first death of a mail with no attempt yet: the lost-handoff sweep, which runs first, recovered it as an
+     * unattempted mail, so no takeover recorded it and the limit never counted it. Recording it there instead left
+     * a `queued` row with history that no recovery claim or sweep takes. It is the takeover's now.
+     */
     #[Test]
-    public function a_sending_mail_the_lost_handoff_sweep_recovers_is_recorded_as_a_dead_try(): void
+    public function a_sending_mail_with_no_attempt_is_left_to_the_takeover_which_counts_it(): void
     {
         $this->messages->unattempted = true;
         $this->messages->store('m-1', 'sending', abandoned: true);
@@ -283,8 +287,12 @@ final class MailWorkerTakeoverTest extends TestCase
 
         $this->worker()->processPayload('{"type":"other"}');
 
-        self::assertSame(['m-1' => 'queued', 'm-2' => 'queued'], [...$this->messages->statuses()], 'both handed over again');
-        self::assertSame([['m-1', MailTakeover::ABANDONED]], array_map(static fn (MailAttempt $a): array => [$a->getMailMessageId(), $a->getProviderStatus()], $this->attempts), 'only the one a worker died on');
+        self::assertSame(['m-1'], $this->sent(), 'taken over and sent');
+        self::assertSame(1, $this->messages->takeoverClaims);
+        self::assertSame(['m-1' => 'sent', 'm-2' => 'queued'], [...$this->messages->statuses()]);
+        self::assertSame([['m-1', MailTakeover::ABANDONED], ['m-1', null]], array_map(static fn (MailAttempt $a): array => [$a->getMailMessageId(), $a->getProviderStatus()], $this->attempts), 'the dead try counted, then the one that finished');
+        self::assertCount(1, $this->queue->published, 'the unattempted queued one is recovered as before');
+        self::assertStringContainsString('"recoveryOnly":true', $this->queue->published[0][1] ?? '');
     }
 
     private function attempt(string $messageId, ?string $providerStatus): void
