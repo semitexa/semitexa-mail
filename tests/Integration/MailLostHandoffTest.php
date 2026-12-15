@@ -375,6 +375,8 @@ final class MailLostHandoffTest extends TestCase
         $fresh = $this->stored('sending', 'smtp', (new \DateTimeImmutable('-890 seconds', $utc))->format('Y-m-d H:i:s'));
         $attempted = $this->stored('sending', 'smtp', self::LONG_AGO, attempts: 1);
         $sink = $this->stored('sending', 'null', self::LONG_AGO);
+        // The positive control: a `queued` row past the window is what this list does hold.
+        $queued = $this->stored('queued', 'smtp', self::LONG_AGO);
         // A sweep with a 5-minute window: a `sending` row still waits out the takeover window.
         $cutoff = new \DateTimeImmutable('-5 minutes');
 
@@ -384,7 +386,7 @@ final class MailLostHandoffTest extends TestCase
         $expected = [$abandoned->getId(), $attempted->getId(), $sink->getId()];
         sort($expected);
         self::assertSame($expected, $taken, 'every `sending` row past the window, the fresh one not');
-        self::assertSame([], $this->ours($this->repository->lostHandoffs($cutoff, 500)), 'the takeover finds it, so this list does not');
+        self::assertSame([$queued->getId()], $this->ours($this->repository->lostHandoffs($cutoff, 500)), 'the takeover finds the `sending` rows, so this list holds the queued one only');
         self::assertFalse($this->repository->claimLostHandoff($fresh, $cutoff));
         self::assertFalse($this->repository->claimLostHandoff($attempted, $cutoff));
         self::assertFalse($this->repository->claimLostHandoff($sink, $cutoff));
@@ -395,7 +397,7 @@ final class MailLostHandoffTest extends TestCase
             ['queued', 'sending', 'sending', 'sending'],
             array_map(fn (MailMessage $m): ?string => $this->repository->findById($m->getId())?->getStatus(), [$abandoned, $fresh, $attempted, $sink]),
         );
-        self::assertSame([], $this->ours($this->repository->lostHandoffs($cutoff, 500)), 'left for a window');
+        self::assertSame([$queued->getId()], $this->ours($this->repository->lostHandoffs($cutoff, 500)), 'the requeued row is left for a window');
         self::assertTrue($this->repository->claimRecoveryForSending($abandoned, new \DateTimeImmutable('-900 seconds')), 'the copy published next takes it');
     }
 
