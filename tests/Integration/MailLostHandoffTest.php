@@ -286,13 +286,15 @@ final class MailLostHandoffTest extends TestCase
         }
 
         self::assertSame(
-            [['mail-handoff', $lost->getId(), 0, true], ['mail-handoff', $pending->getId(), 0, true], ['mail-handoff', $crashed->getId(), 0, true]],
+            [['mail-handoff', $lost->getId(), 0, true], ['mail-handoff', $pending->getId(), 0, true]],
             array_map(static fn (array $p): array => [$p[0], $p[1]['messageId'] ?? null, $p[1]['attempts'] ?? null, $p[1]['recoveryOnly'] ?? null], $queue->published),
-            'each lost mail once, the one its dead worker left `sending` too; not the attempted, the null-driver, the recent or the freshly taken one',
+            // verify:accept-test-change idea-mail-lost-handoff-list-skips-sending: a `sending` row a dead worker left is the takeover's (abandonedSending), not this list's
+            'each lost mail once; not the attempted, the null-driver, the recent one, or a `sending` one, which the takeover finds',
         );
         self::assertSame('queued', $this->repository->findById($lost->getId())?->getStatus());
         self::assertSame('pending', $this->repository->findById($pending->getId())?->getStatus());
-        self::assertSame('queued', $this->repository->findById($crashed->getId())?->getStatus(), 'waiting again for the copy just published');
+        self::assertSame('sending', $this->repository->findById($crashed->getId())?->getStatus(), 'left to the takeover');
+        self::assertSame([$crashed->getId()], $this->ours($this->repository->abandonedSending(new \DateTimeImmutable('-900 seconds'), 500)), 'which lists it, and not the freshly taken one');
     }
 
     /**
@@ -373,10 +375,18 @@ final class MailLostHandoffTest extends TestCase
         $fresh = $this->stored('sending', 'smtp', (new \DateTimeImmutable('-890 seconds', $utc))->format('Y-m-d H:i:s'));
         $attempted = $this->stored('sending', 'smtp', self::LONG_AGO, attempts: 1);
         $sink = $this->stored('sending', 'null', self::LONG_AGO);
+        // The positive control: a `queued` row past the window is what this list does hold.
+        $queued = $this->stored('queued', 'smtp', self::LONG_AGO);
         // A sweep with a 5-minute window: a `sending` row still waits out the takeover window.
         $cutoff = new \DateTimeImmutable('-5 minutes');
 
-        self::assertSame([$abandoned->getId()], $this->ours($this->repository->lostHandoffs($cutoff, 500)));
+        // verify:accept-test-change idea-mail-lost-handoff-list-skips-sending: the takeover lists a dead worker's `sending` row; this list holds none
+        $taken = $this->ours($this->repository->abandonedSending(new \DateTimeImmutable('-900 seconds'), 500));
+        sort($taken);
+        $expected = [$abandoned->getId(), $attempted->getId(), $sink->getId()];
+        sort($expected);
+        self::assertSame($expected, $taken, 'every `sending` row past the window, the fresh one not');
+        self::assertSame([$queued->getId()], $this->ours($this->repository->lostHandoffs($cutoff, 500)), 'the takeover finds the `sending` rows, so this list holds the queued one only');
         self::assertFalse($this->repository->claimLostHandoff($fresh, $cutoff));
         self::assertFalse($this->repository->claimLostHandoff($attempted, $cutoff));
         self::assertFalse($this->repository->claimLostHandoff($sink, $cutoff));
@@ -387,7 +397,7 @@ final class MailLostHandoffTest extends TestCase
             ['queued', 'sending', 'sending', 'sending'],
             array_map(fn (MailMessage $m): ?string => $this->repository->findById($m->getId())?->getStatus(), [$abandoned, $fresh, $attempted, $sink]),
         );
-        self::assertSame([], $this->ours($this->repository->lostHandoffs($cutoff, 500)), 'left for a window');
+        self::assertSame([$queued->getId()], $this->ours($this->repository->lostHandoffs($cutoff, 500)), 'the requeued row is left for a window');
         self::assertTrue($this->repository->claimRecoveryForSending($abandoned, new \DateTimeImmutable('-900 seconds')), 'the copy published next takes it');
     }
 

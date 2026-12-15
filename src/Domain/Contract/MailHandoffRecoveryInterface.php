@@ -29,7 +29,9 @@ interface MailHandoffRecoveryInterface
      * Also a mail `sending` with no attempt, last changed before
      * $untouchedSince and longer ago than the takeover window (15 minutes):
      * the worker that took it died before trying, and when its queue message
-     * is gone too nothing else finds the mail.
+     * is gone too nothing else finds the mail. A repository that also
+     * implements MailAbandonedSendingInterface lists no `sending` mail here:
+     * abandonedSending() finds those, and the worker takes them over.
      *
      * @return list<MailMessage>
      */
