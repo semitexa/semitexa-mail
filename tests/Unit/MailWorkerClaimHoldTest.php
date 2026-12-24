@@ -157,6 +157,28 @@ final class MailWorkerClaimHoldTest extends TestCase
     }
 
     /**
+     * A queue delivers a message at least once: again when its worker's
+     * acknowledgement was late or lost. The mail had been stopped, as it may
+     * have arrived, and the second copy sent it once more (review, mail#37).
+     */
+    #[Test]
+    public function a_second_copy_of_the_message_does_not_send_a_mail_that_failed(): void
+    {
+        $this->messages->store('m-1', 'queued');
+        $this->transport->result = new MailTransportResult(status: MailTransportStatus::Failed, errorCode: 'unknown_transport_error', errorMessage: 'No reply after the message was sent');
+        $copy = (new QueuedMailMessage(messageId: 'm-1'))->toJson();
+
+        $this->worker()->processPayload($copy);
+        self::assertSame(1, $this->transport->deliveries);
+        $this->worker()->processPayload($copy);
+
+        self::assertSame(1, $this->transport->deliveries, 'only a new send() may try it again');
+        $row = $this->messages->findById('m-1');
+        self::assertSame(['failed', 'unknown_transport_error'], [$row?->getStatus(), $row?->getErrorCode()]);
+        self::assertStringContainsString("'m-1' already failed", $this->output->fetch());
+    }
+
+    /**
      * The worker stalled between its claim and its first write, past the
      * takeover window. That write put its own mark back on the row another
      * worker had taken meanwhile, and it sent the mail beside that worker
@@ -333,7 +355,7 @@ final class MailClaimHoldMessages implements MailRepositoryInterface, MailOutcom
         $id = $message->getId();
         $status = $this->byId[$id]->getStatus();
         $stale = $status === 'sending' && isset($this->abandoned[$id]);
-        if (!($as === self::AS_TAKEOVER ? $stale : $status !== 'sent' && ($status !== 'sending' || $stale))) {
+        if (!($as === self::AS_TAKEOVER ? $stale : !in_array($status, ['sent', 'failed'], true) && ($status !== 'sending' || $stale))) {
             return false;
         }
         // The claim's one write: `sending`, with the claimant's token.

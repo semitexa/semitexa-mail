@@ -97,6 +97,35 @@ final class MailAbandonedRowClaimTest extends TestCase
     }
 
     /**
+     * What the queue may still move to `sending`. A failed mail may have
+     * arrived, and a second copy of its queue message took it all the same
+     * and sent it again (review, mail#37). A resend makes it `pending` first.
+     */
+    #[Test]
+    public function a_mail_that_ended_is_not_moved_to_sending_again(): void
+    {
+        $repository = new MailMessageRepository();
+        $cutoff = new \DateTimeImmutable('-15 minutes');
+        $claimed = [];
+        foreach (['pending', 'queued', 'deferred', 'enqueue_failed', 'failed', 'sent'] as $status) {
+            $row = $this->stored($repository, $status, null);
+            $claimed[$status] = [$repository->claimForSending($row, $cutoff), $repository->findById($row->getId())?->getStatus()];
+        }
+
+        self::assertSame([
+            'pending' => [true, 'sending'],
+            'queued' => [true, 'sending'],
+            'deferred' => [true, 'sending'],
+            'enqueue_failed' => [true, 'sending'],
+            'failed' => [false, 'failed'],
+            'sent' => [false, 'sent'],
+        ], $claimed);
+        $failed = $this->stored($repository, 'failed', null);
+        self::assertTrue($repository->claimForResend($failed));
+        self::assertTrue($repository->claimForSending($failed, $cutoff), 'the resend\'s own');
+    }
+
+    /**
      * Two keyed sends read the same failed row. The first took it, sent it
      * and stored an outcome it may not repeat; the second, still holding its
      * old read, matched on `failed` alone and sent the mail a second time.

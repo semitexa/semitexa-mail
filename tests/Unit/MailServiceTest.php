@@ -917,6 +917,7 @@ final class MailServiceTest extends TestCase
         putenv('EVENTS_TRANSPORT=mail-test-delayed');
         MailServiceDelayedQueueSpy::$delayed = [];
         $id = $this->queuedMessage();
+        $this->messages->save(($this->messages->byId($id) ?? self::fail('not stored'))->with(['status' => 'sending']));
         $this->messages->heldByAnotherWorker[$id] = true;
 
         $this->worker()->processPayload((new QueuedMailMessage(messageId: $id))->toJson());
@@ -1182,8 +1183,8 @@ final class MailServiceTest extends TestCase
         self::assertSame($after, $this->messages->byId($id)?->getStatus());
         self::assertSame($errorCode, $this->messages->byId($id)?->getErrorCode());
         self::assertSame([], MailServiceQueueSpy::$published, 'no retry of its own');
-        self::assertSame(0, $this->messages->sendingClaims, 'never through the ordinary claim, which takes a failed or deferred row');
-        self::assertSame($status === 'sent' ? 0 : 1, $this->messages->recoveryClaims, 'one conditional write decides');
+        self::assertSame(0, $this->messages->sendingClaims, 'never through the ordinary claim, which takes a deferred row');
+        self::assertSame(in_array($status, ['sent', 'failed'], true) ? 0 : 1, $this->messages->recoveryClaims, 'a mail that ended is not claimed at all; for the others one conditional write decides');
     }
 
     /**
@@ -1525,7 +1526,7 @@ final class MailServiceMessages implements MailRepositoryInterface, MailRecovery
         $this->sendingClaims++;
         $this->sinceTheRead();
         $stored = $this->byId[$message->getId()] ?? null;
-        if ($stored === null || $stored->getStatus() === 'sent' || isset($this->heldByAnotherWorker[$message->getId()])) {
+        if ($stored === null || in_array($stored->getStatus(), ['sent', 'failed'], true) || isset($this->heldByAnotherWorker[$message->getId()])) {
             return false;
         }
         $this->byId[$message->getId()] = $stored->with(['status' => 'sending']);

@@ -173,6 +173,35 @@ final class MailWorkerTakeoverTest extends TestCase
         self::assertSame([1, 0], [$this->messages->takeoverClaims, $this->messages->sendingClaims], 'one conditional write decides');
     }
 
+    /** @return iterable<string, array{string, int, string}> the status since the read, deliveries, the status after */
+    public static function outcomesAnOrdinaryCopyMeets(): iterable
+    {
+        yield 'sent' => ['sent', 0, 'sent'];
+        yield 'failed for good, perhaps after it had arrived' => ['failed', 0, 'failed'];
+        yield 'deferred: this copy may be the retry' => ['deferred', 1, 'sent'];
+    }
+
+    /**
+     * An ordinary copy that read the row `queued` claims it in one write. That
+     * write took a row another worker had ended as `failed` in between, and
+     * the mail was sent again (review, mail#37).
+     */
+    #[Test]
+    #[\PHPUnit\Framework\Attributes\DataProvider('outcomesAnOrdinaryCopyMeets')]
+    public function an_ordinary_copy_takes_no_mail_that_ended_since_it_was_read(string $meanwhile, int $deliveries, string $after): void
+    {
+        $this->useQueue($queue = new MailTakeoverDelayedQueueSpy());
+        $this->messages->store('m-1', 'queued');
+        $this->messages->beforeClaim = static fn (MailTakeoverMessages $messages) => $messages->store('m-1', $meanwhile);
+
+        $this->worker(sweeping: false)->processPayload((new QueuedMailMessage(messageId: 'm-1'))->toJson());
+
+        self::assertSame($deliveries, $this->fake->count());
+        self::assertSame($after, $this->messages->status('m-1'));
+        self::assertSame([0, 1], [$this->messages->takeoverClaims, $this->messages->sendingClaims], 'one conditional write decides');
+        self::assertSame([], $queue->delayed, 'nothing is left to look at later');
+    }
+
     /** On a queue gone idle nothing ran the sweeps again: each one leaves the message that starts the next. */
     #[Test]
     public function a_sweep_leaves_a_wake_up_for_the_next_one_and_the_wake_up_starts_it(): void
@@ -471,7 +500,7 @@ final class MailTakeoverMessages implements MailRepositoryInterface, MailSending
         $this->sinceTheRead();
         $id = $message->getId();
         $status = $this->status($id);
-        if ($status === null || $status === 'sent' || ($status === 'sending' && !isset($this->abandoned[$id]))) {
+        if (in_array($status, [null, 'sent', 'failed'], true) || ($status === 'sending' && !isset($this->abandoned[$id]))) {
             return false;
         }
         $this->save($this->byId[$id]->with(['status' => 'sending']));
