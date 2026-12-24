@@ -14,9 +14,10 @@ use Semitexa\Mail\Domain\Model\MailMessage;
 interface MailSendingClaimInterface
 {
     /**
-     * Mark $message `sending` unless it is `sent`, or `sending` and last
-     * changed at or after $staleBefore (another worker is on it). True for
-     * exactly one of two concurrent callers.
+     * Mark $message `sending` unless it is `sent` or `failed` (it ended: a
+     * failed one may have arrived, and a resend makes it `pending` first), or
+     * `sending` and last changed at or after $staleBefore (another worker is
+     * on it). True for exactly one of two concurrent callers.
      */
     public function claimForSending(MailMessage $message, \DateTimeImmutable $staleBefore): bool;
 }

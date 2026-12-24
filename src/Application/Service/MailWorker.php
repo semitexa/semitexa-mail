@@ -319,9 +319,10 @@ final class MailWorker
             return;
         }
 
-        // Idempotent restart safety
-        if ($mailMessage->getStatus() === MailMessageStatus::Sent->value) {
-            $this->log("Mail message '{$message->messageId}' already sent — skipping.", 'info');
+        // A queue delivers a message at least once. A mail that ended is not sent again by its second copy: a
+        // failed one may have arrived (no reply after it went out), and to try it again is send()'s to decide.
+        if (in_array($mailMessage->getStatus(), [MailMessageStatus::Sent->value, MailMessageStatus::Failed->value], true)) {
+            $this->log("Mail message '{$message->messageId}' already {$mailMessage->getStatus()} — skipping.", 'info');
             return;
         }
         // The other worker ended it some other way: its retry or failure stands.
@@ -359,11 +360,8 @@ final class MailWorker
         };
         if (!$claimed) {
             $status = $this->mailRepository->findById($message->messageId)?->getStatus();
-            if ($status === MailMessageStatus::Sent->value) {
-                $this->log("Mail message '{$message->messageId}' already sent — skipping.", 'info');
-                return;
-            }
-            if ($message->takeoverOnly && $status !== MailMessageStatus::Sending->value) {
+            // Whichever copy this is: the worker that held the mail ended it, and a retry is that worker's.
+            if ($status !== MailMessageStatus::Sending->value) {
                 $this->log("Mail message '{$message->messageId}' was finished by the worker that held it (" . ($status ?? 'gone') . ') — skipping.', 'info');
                 return;
             }

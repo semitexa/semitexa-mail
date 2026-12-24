@@ -191,7 +191,7 @@ class MailMessageRepository implements MailRepositoryInterface, MailRetentionInt
             self::AS_TAKEOVER => "status = 'sending' AND updated_at < :abandoned",
             self::AS_RECOVERY => "(status IN ('queued', 'pending') OR (status = 'sending' AND updated_at < :abandoned))
                AND " . self::NEVER_TRIED,
-            default => "status <> 'sent' AND (status <> 'sending' OR updated_at < :abandoned)",
+            default => "status NOT IN ('sent', 'failed') AND (status <> 'sending' OR updated_at < :abandoned)",
         };
 
         return $this->orm()->getQueryAdapter()->execute(
