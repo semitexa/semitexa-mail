@@ -266,7 +266,7 @@ final class MailSmallFixesTest extends TestCase
         $message->cc = [new MailRecipient('typo@nowhere.test'), new MailRecipient('скринька@nowhere.test')];
         [$process, $port] = self::smtpServer([
             'typo@nowhere.test' => "550-5.1.1 Empf\xE4nger\x1B[7m\r\n550 5.1.1 unbekannt",
-            'скринька@nowhere.test' => "550 5.1.1 Немає\u{A0}такої, шкода",
+            'скринька@nowhere.test' => "550 5.1.1 Немає\u{A0}такої,\u{85}дуже\u{2028}шкода\u{9B}7m",
         ], smtpUtf8: true);
         try {
             $result = (new \Semitexa\Mail\Application\Service\SmtpMailTransport())->deliver($message, new \Semitexa\Mail\Domain\Model\MailerConfig(host: '127.0.0.1', port: $port, timeoutSeconds: 5));
@@ -276,7 +276,7 @@ final class MailSmallFixesTest extends TestCase
         }
 
         self::assertSame('accepted', $result->status->value, (string) $result->errorMessage);
-        self::assertSame("Not delivered to: typo@nowhere.test (550-5.1.1 Empf\u{FFFD}nger?[7m 550 5.1.1 unbekannt); скринька@nowhere.test (550 5.1.1 Немає\u{A0}такої, шкода)", $result->errorMessage);
+        self::assertSame("Not delivered to: typo@nowhere.test (550-5.1.1 Empf\u{FFFD}nger?[7m 550 5.1.1 unbekannt); скринька@nowhere.test (550 5.1.1 Немає\u{A0}такої, дуже шкода?7m)", $result->errorMessage);
     }
 
     /**

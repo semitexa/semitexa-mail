@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace Semitexa\Mail\Application\Service;
 
 use Semitexa\Core\Environment;
+use Semitexa\Core\Support\Str;
 use Semitexa\Mail\Exception\MailTlsException;
 use Semitexa\Mail\Exception\SmtpException;
 
@@ -187,7 +188,7 @@ final class SmtpMailTransport implements MailClaimedDeliveryInterface
                         throw $e;
                     }
                     // One line: a multi-line reply split the row's message and the log line.
-                    $refused[] = ['email' => $storedRecipients[$i]->email, 'smtp_code' => $e->smtpCode, 'smtp_response' => trim((string) preg_replace(['/\s*\r?\n\s*/', '/[\x00-\x1F\x7F]/'], [' ', '?'], $e->smtpResponse))];
+                    $refused[] = ['email' => $storedRecipients[$i]->email, 'smtp_code' => $e->smtpCode, 'smtp_response' => trim((string) preg_replace(['/\s*\R\s*/u', '/\p{Cc}/u'], [' ', '?'], Str::utf8($e->smtpResponse)))];
                     $lastRefusal = $e;
                 }
             }

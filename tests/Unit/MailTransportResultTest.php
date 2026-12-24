@@ -34,4 +34,22 @@ final class MailTransportResultTest extends TestCase
         self::assertSame($kept, $result->errorMessage);
         self::assertLessThanOrEqual(65535, strlen((string) $kept));
     }
+
+    /** No polyfill has mb_strcut(): the Error it was there reported a mail the server had accepted as failed. */
+    #[Test]
+    public function a_php_without_mbstring_cuts_it_the_same(): void
+    {
+        $autoload = dirname((string) (new \ReflectionClass(\Composer\Autoload\ClassLoader::class))->getFileName(), 2) . '/autoload.php';
+        $process = proc_open([
+            PHP_BINARY, '-d', 'disable_functions=mb_strcut', '-d', 'display_errors=stderr', '-r',
+            'require $argv[1]; echo (new ' . MailTransportResult::class . '(' . MailTransportStatus::class . '::Accepted, errorMessage: str_repeat("я", 32768)))->errorMessage;',
+            '--', $autoload,
+        ], [1 => ['pipe', 'w'], 2 => ['pipe', 'w']], $pipes);
+        self::assertIsResource($process);
+        $kept = stream_get_contents($pipes[1]);
+        $errors = stream_get_contents($pipes[2]);
+        proc_close($process);
+
+        self::assertSame(str_repeat('я', 32759) . ' … (truncated)', $kept, (string) $errors);
+    }
 }

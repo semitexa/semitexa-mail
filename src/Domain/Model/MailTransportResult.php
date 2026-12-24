@@ -36,10 +36,18 @@ final readonly class MailTransportResult
     private static function storable(string $words): string
     {
         $words = Str::utf8($words);
+        if (strlen($words) <= self::MAX_ERROR_MESSAGE) {
+            return $words;
+        }
 
-        return strlen($words) <= self::MAX_ERROR_MESSAGE
-            ? $words
-            : mb_strcut($words, 0, self::MAX_ERROR_MESSAGE - strlen(self::TRUNCATED), 'UTF-8') . self::TRUNCATED;
+        // Between letters: a byte 10xxxxxx goes on with one. By hand, because no polyfill has
+        // mb_strcut(), and a PHP without it would report a mail the server accepted as failed.
+        $end = self::MAX_ERROR_MESSAGE - strlen(self::TRUNCATED);
+        while ((ord($words[$end]) & 0b1100_0000) === 0b1000_0000) {
+            $end--;
+        }
+
+        return substr($words, 0, $end) . self::TRUNCATED;
     }
 
     /**
