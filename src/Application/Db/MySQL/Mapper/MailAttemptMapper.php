@@ -75,7 +75,8 @@ final class MailAttemptMapper implements ResourceModelMapperInterface
             provider_status: $domainModel->getProviderStatus(),
             provider_response_json: $domainModel->getProviderResponse() === []
                 ? null
-                : (string) json_encode($domainModel->getProviderResponse(), JSON_THROW_ON_ERROR | JSON_UNESCAPED_UNICODE),
+                // A server's words, in whatever charset it has.
+                : (string) json_encode($domainModel->getProviderResponse(), JSON_THROW_ON_ERROR | JSON_UNESCAPED_UNICODE | JSON_INVALID_UTF8_SUBSTITUTE),
             error_code: $domainModel->getErrorCode(),
             error_message: $domainModel->getErrorMessage(),
         );
