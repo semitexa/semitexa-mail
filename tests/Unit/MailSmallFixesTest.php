@@ -258,13 +258,16 @@ final class MailSmallFixesTest extends TestCase
         }
     }
 
-    /** A legacy server's 8-bit reply reaches the sent row ASCII-only, on one line. */
+    /** A legacy server's 8-bit reply reaches the sent row as text, on one line; one in UTF-8 as it is. */
     #[Test]
-    public function a_refusal_reply_is_stored_as_one_ascii_line_without_its_code_twice(): void
+    public function a_refusal_reply_is_stored_as_one_line_of_text_without_its_code_twice(): void
     {
         $message = $this->message();
-        $message->cc = [new MailRecipient('typo@nowhere.test')];
-        [$process, $port] = self::smtpServer(['typo@nowhere.test' => "550-5.1.1 Empf\xE4nger\r\n550 5.1.1 unbekannt"]);
+        $message->cc = [new MailRecipient('typo@nowhere.test'), new MailRecipient('скринька@nowhere.test')];
+        [$process, $port] = self::smtpServer([
+            'typo@nowhere.test' => "550-5.1.1 Empf\xE4nger\x1B[7m\r\n550 5.1.1 unbekannt",
+            'скринька@nowhere.test' => "550 5.1.1 Немає\u{A0}такої, шкода",
+        ], smtpUtf8: true);
         try {
             $result = (new \Semitexa\Mail\Application\Service\SmtpMailTransport())->deliver($message, new \Semitexa\Mail\Domain\Model\MailerConfig(host: '127.0.0.1', port: $port, timeoutSeconds: 5));
         } finally {
@@ -273,7 +276,7 @@ final class MailSmallFixesTest extends TestCase
         }
 
         self::assertSame('accepted', $result->status->value, (string) $result->errorMessage);
-        self::assertSame('Not delivered to: typo@nowhere.test (550-5.1.1 Empf?nger 550 5.1.1 unbekannt)', $result->errorMessage);
+        self::assertSame("Not delivered to: typo@nowhere.test (550-5.1.1 Empf\u{FFFD}nger?[7m 550 5.1.1 unbekannt); скринька@nowhere.test (550 5.1.1 Немає\u{A0}такої, шкода)", $result->errorMessage);
     }
 
     /**
@@ -299,7 +302,7 @@ final class MailSmallFixesTest extends TestCase
         }
 
         self::assertSame('accepted', $result->status->value);
-        self::assertSame(\Semitexa\Mail\Application\Service\SmtpMailTransport::MAX_ERROR_MESSAGE, strlen((string) $result->errorMessage));
+        self::assertSame(\Semitexa\Mail\Domain\Model\MailTransportResult::MAX_ERROR_MESSAGE, strlen((string) $result->errorMessage));
         self::assertStringStartsWith('Not delivered to: user1@nowhere.test (550 5.1.1', (string) $result->errorMessage);
         self::assertStringEndsWith(' … (truncated)', (string) $result->errorMessage);
         self::assertCount(300, $result->providerResponse['refused_recipients'] ?? [], 'every address is still in the response');

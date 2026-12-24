@@ -29,11 +29,6 @@ final class SmtpMailTransport implements MailClaimedDeliveryInterface
      */
     private const FINAL_REPLY_SECONDS = 240;
 
-    /** A MySQL TEXT column (error_message) holds 65 535 bytes. */
-    public const int MAX_ERROR_MESSAGE = 65535;
-
-    private const string TRUNCATED = ' … (truncated)';
-
     /**
      * The whole conversation, connect to the last reply. A worker takes over
      * a row left `sending` for MailService::ABANDONED_AFTER_SECONDS (900), so
@@ -192,9 +187,7 @@ final class SmtpMailTransport implements MailClaimedDeliveryInterface
                         throw $e;
                     }
                     // One line: a multi-line reply split the row's message and the log line.
-                    // ASCII only: a legacy server's 8-bit reply made strict MySQL refuse
-                    // the save of the sent row, left sending, and sent again.
-                    $refused[] = ['email' => $storedRecipients[$i]->email, 'smtp_code' => $e->smtpCode, 'smtp_response' => trim((string) preg_replace(['/\s*\r?\n\s*/', '/[^\x20-\x7E]/'], [' ', '?'], $e->smtpResponse))];
+                    $refused[] = ['email' => $storedRecipients[$i]->email, 'smtp_code' => $e->smtpCode, 'smtp_response' => trim((string) preg_replace(['/\s*\r?\n\s*/', '/[\x00-\x1F\x7F]/'], [' ', '?'], $e->smtpResponse))];
                     $lastRefusal = $e;
                 }
             }
@@ -260,20 +253,13 @@ final class SmtpMailTransport implements MailClaimedDeliveryInterface
                 static fn (array $r): string => "{$r['email']} ({$r['smtp_response']})",
                 $refused,
             ));
-            // error_message is a TEXT column: a few hundred refused addresses
-            // went past it, the save of the sent row failed, the row stayed
-            // `sending` and a resend delivered the mail again. Cut between
-            // characters (a stored address may be UTF-8); every address is
-            // still in providerResponse.
-            if ($notDelivered !== null && strlen($notDelivered) > self::MAX_ERROR_MESSAGE) {
-                $notDelivered = mb_strcut($notDelivered, 0, self::MAX_ERROR_MESSAGE - strlen(self::TRUNCATED), 'UTF-8') . self::TRUNCATED;
-            }
 
             return new MailTransportResult(
                 status: MailTransportStatus::Accepted,
                 providerMessageId: $message->messageId,
                 // Said on the message row, which still reads sent: a refused
-                // cc showed nowhere anyone looks.
+                // cc showed nowhere anyone looks. Cut there to what the column
+                // holds; every address is in providerResponse.
                 errorMessage: $notDelivered,
                 providerStatus: $refused === [] ? 'sent' : 'sent_partially',
                 providerResponse: ['smtp_response' => $dataResponse] + ($refused === [] ? [] : ['refused_recipients' => $refused]),
