@@ -12,5 +12,5 @@ interface MailTransportInterface
 {
     public function key(): string;
 
-    public function deliver(PreparedMailMessage $message, MailerConfig $config): MailTransportResult;
+    public function deliver(PreparedMailMessage $message, #[\SensitiveParameter] MailerConfig $config): MailTransportResult;
 }

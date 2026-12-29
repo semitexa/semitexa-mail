@@ -11,12 +11,14 @@ final readonly class MailerConfig
         public string $host = '127.0.0.1',
         public int $port = 1025,
         public ?string $username = null,
+        #[\SensitiveParameter]
         public ?string $password = null,
         public ?string $encryption = null,
         public string $fromEmail = 'noreply@localhost',
         public ?string $fromName = null,
         public ?string $replyTo = null,
         public ?string $apiBaseUrl = null,
+        #[\SensitiveParameter]
         public ?string $apiToken = null,
         public int $timeoutSeconds = 30,
         public string $queue = 'mail',

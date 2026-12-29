@@ -22,5 +22,5 @@ interface MailClaimedDeliveryInterface extends MailTransportInterface
      * just before the step after which the provider has the mail: on false
      * that step is not taken, and the result is not Accepted.
      */
-    public function deliverWhileHeld(PreparedMailMessage $message, MailerConfig $config, MailDeliveryClaimInterface $claim): MailTransportResult;
+    public function deliverWhileHeld(PreparedMailMessage $message, #[\SensitiveParameter] MailerConfig $config, MailDeliveryClaimInterface $claim): MailTransportResult;
 }

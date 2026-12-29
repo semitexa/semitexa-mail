@@ -17,7 +17,7 @@ final class NullMailTransport implements MailTransportInterface
         return 'null';
     }
 
-    public function deliver(PreparedMailMessage $message, MailerConfig $config): MailTransportResult
+    public function deliver(PreparedMailMessage $message, #[\SensitiveParameter] MailerConfig $config): MailTransportResult
     {
         return new MailTransportResult(
             status: MailTransportStatus::Accepted,
