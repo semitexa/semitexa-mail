@@ -269,7 +269,7 @@ final class MailService implements MailServiceInterface
      * row, which the unique index refused, and send() threw: a failed mail
      * could not be retried under its key.
      */
-    private function again(MailMessage $existing, MailEnvelope $envelope, MailSendOptions $options, MailerConfig $config): MailDispatchResult
+    private function again(MailMessage $existing, MailEnvelope $envelope, MailSendOptions $options, #[\SensitiveParameter] MailerConfig $config): MailDispatchResult
     {
         $id = $existing->getId();
         // The row's mailer, as the worker resolves it: a resend sent now and
@@ -311,7 +311,7 @@ final class MailService implements MailServiceInterface
      * first, so of two send() calls retrying the key at once, one delivers
      * and the other answers Queued. Both used to deliver it.
      */
-    private function resend(MailMessage $existing, MailSendOptions $options, MailerConfig $config): MailDispatchResult
+    private function resend(MailMessage $existing, MailSendOptions $options, #[\SensitiveParameter] MailerConfig $config): MailDispatchResult
     {
         if (!$this->mailRepository instanceof MailResendClaimInterface) {
             return $this->deliverOrQueue($existing->with(['errorCode' => null, 'errorMessage' => null]), $options, $config);
@@ -340,7 +340,7 @@ final class MailService implements MailServiceInterface
      * it goes through the same pending → sending step, or a held-back
      * delivery reaching its turn right after the claim would send it too.
      */
-    private function takeOver(MailMessage $claimed, MailSendOptions $options, MailerConfig $config, bool $fromDeadWorker = false): MailDispatchResult
+    private function takeOver(MailMessage $claimed, MailSendOptions $options, #[\SensitiveParameter] MailerConfig $config, bool $fromDeadWorker = false): MailDispatchResult
     {
         if (isset($this->orm) && $this->orm->getTransactionManager()->isActive()) {
             return $this->deliverOrQueue($claimed, $options, $config, $fromDeadWorker); // takes it after the commit
@@ -362,7 +362,7 @@ final class MailService implements MailServiceInterface
      * runWithRetry() replaying the unit mailed them twice: the rollback had
      * taken the idempotency key with it.
      */
-    private function deliverOrQueue(MailMessage $mailMessage, MailSendOptions $options, MailerConfig $config, bool $fromDeadWorker = false): MailDispatchResult
+    private function deliverOrQueue(MailMessage $mailMessage, MailSendOptions $options, #[\SensitiveParameter] MailerConfig $config, bool $fromDeadWorker = false): MailDispatchResult
     {
         $transaction = isset($this->orm) ? $this->orm->getTransactionManager() : null;
         if ($transaction !== null && $transaction->isActive()) {
@@ -397,7 +397,7 @@ final class MailService implements MailServiceInterface
         return $this->deliverNow($mailMessage, $options, $config);
     }
 
-    private function deliverNow(MailMessage $mailMessage, MailSendOptions $options, MailerConfig $config): MailDispatchResult
+    private function deliverNow(MailMessage $mailMessage, MailSendOptions $options, #[\SensitiveParameter] MailerConfig $config): MailDispatchResult
     {
         if ($options->mode === MailSendMode::Queued && !$this->queueIsProcessLocal()) {
             return $this->dispatchToQueue($mailMessage, $mailMessage->getId(), $config->queue);
@@ -476,7 +476,7 @@ final class MailService implements MailServiceInterface
         MailMessage $mailMessage,
         string $messageId,
         array $attachmentRefs,
-        MailerConfig $config,
+        #[\SensitiveParameter] MailerConfig $config,
     ): MailDispatchResult {
         $mailMessage = $this->mailRepository->save($mailMessage->with([
             'status' => MailMessageStatus::Sending->value,

@@ -62,7 +62,7 @@ final class SmtpMailTransport implements MailClaimedDeliveryInterface
         return 'smtp';
     }
 
-    public function deliver(PreparedMailMessage $message, MailerConfig $config): MailTransportResult
+    public function deliver(PreparedMailMessage $message, #[\SensitiveParameter] MailerConfig $config): MailTransportResult
     {
         return $this->converse($message, $config, null);
     }
@@ -74,12 +74,12 @@ final class SmtpMailTransport implements MailClaimedDeliveryInterface
      * that moment, so however long anything before it took (a server that
      * reads the message slowly), a mail taken over meanwhile is not completed.
      */
-    public function deliverWhileHeld(PreparedMailMessage $message, MailerConfig $config, MailDeliveryClaimInterface $claim): MailTransportResult
+    public function deliverWhileHeld(PreparedMailMessage $message, #[\SensitiveParameter] MailerConfig $config, MailDeliveryClaimInterface $claim): MailTransportResult
     {
         return $this->converse($message, $config, $claim);
     }
 
-    private function converse(PreparedMailMessage $message, MailerConfig $config, ?MailDeliveryClaimInterface $claim): MailTransportResult
+    private function converse(PreparedMailMessage $message, #[\SensitiveParameter] MailerConfig $config, ?MailDeliveryClaimInterface $claim): MailTransportResult
     {
         $socket = null;
         // From here, not from the connection: a slow connect counts too.
@@ -306,7 +306,7 @@ final class SmtpMailTransport implements MailClaimedDeliveryInterface
     /**
      * @return resource
      */
-    private function connect(MailerConfig $config, ?string $encryption, float $endsAt, ?MailDeliveryClaimInterface $claim)
+    private function connect(#[\SensitiveParameter] MailerConfig $config, ?string $encryption, float $endsAt, ?MailDeliveryClaimInterface $claim)
     {
         $protocol = $encryption === 'ssl' ? 'ssl' : 'tcp';
         $address = "{$protocol}://{$config->host}:{$config->port}";
@@ -365,7 +365,7 @@ final class SmtpMailTransport implements MailClaimedDeliveryInterface
     /**
      * @param resource $socket
      */
-    private function authenticate($socket, string $username, string $password, string $ehloReply): void
+    private function authenticate($socket, string $username, #[\SensitiveParameter] string $password, string $ehloReply): void
     {
         // LOGIN as before, PLAIN when the server offers only that (LOGIN was
         // the one mechanism, and such servers refused every send).
@@ -400,8 +400,9 @@ final class SmtpMailTransport implements MailClaimedDeliveryInterface
 
     /**
      * @param resource $socket
+     * @param string $command the password too, when it signs in
      */
-    private function sendCommand($socket, string $command, int $expectedCode): string
+    private function sendCommand($socket, #[\SensitiveParameter] string $command, int $expectedCode): string
     {
         fwrite($socket, $command . "\r\n");
         return $this->readResponse($socket, $expectedCode);

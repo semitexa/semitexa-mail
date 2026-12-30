@@ -20,7 +20,7 @@ final class FakeMailTransport implements MailTransportInterface
         return 'fake';
     }
 
-    public function deliver(PreparedMailMessage $message, MailerConfig $config): MailTransportResult
+    public function deliver(PreparedMailMessage $message, #[\SensitiveParameter] MailerConfig $config): MailTransportResult
     {
         $this->sent[] = $message;
 
